@@ -66,8 +66,14 @@ def test_decoupled_writer_context_isolation_persona_and_gates(tmp_path: Path, mo
         + rewritten_reply
     )
     chap_reply = '{"chapters": [{"title": "合规与关税风向", "start": 0, "end": 2}, {"title": "服务端效率", "start": 2, "end": 3}]}'
+    headline_reply = (
+        '{"title": "AI硬件合规落地：三家公司暂未回应，服务端效率先提速", '
+        '"douyin_title": "AI硬件合规落地，三家公司暂未回应", '
+        '"cover_headline": "AI硬件合规落地", '
+        '"reason": "亮出核心主体与事件反差"}'
+    )
 
-    fake = _FakeClient([draft_reply, review_reply, rewritten_reply, fc_reply, chap_reply])
+    fake = _FakeClient([draft_reply, review_reply, rewritten_reply, fc_reply, chap_reply, headline_reply])
     col = SimpleNamespace(key="news_digest_v2", topic_kind="roundup", voice_id="voxcpm_anchor", script_style="")
 
     with patch("core.video.decoupled_writer.LLMClient", return_value=fake):
@@ -79,19 +85,24 @@ def test_decoupled_writer_context_isolation_persona_and_gates(tmp_path: Path, mo
             config_dir=str(tmp_path),
         )
 
-    # Context decoupling invariant: Stage 2 (review) & Stage 3 (rewrite) MUST NOT see raw source report!
-    assert len(fake.prompts) == 5
+    # Context decoupling invariant: Stage 2 (review), Stage 3 (rewrite), Stage 6 (headline) MUST NOT see raw source report!
+    assert len(fake.prompts) == 6
     assert "SECRET_CARD_TOKEN_999" in fake.prompts[0]
     assert "SECRET_CARD_TOKEN_999" not in fake.prompts[1]
     assert "SECRET_CARD_TOKEN_999" not in fake.prompts[2]
     assert "SECRET_CARD_TOKEN_999" in fake.prompts[3]
+    assert "SECRET_CARD_TOKEN_999" not in fake.prompts[5]
 
     # Persona injected into Stage 1 & preserved in Stage 3
     assert "洛洛" in fake.prompts[0]
     assert "洛洛" in fake.prompts[2]
 
-    # Verbatim chapterization check
-    assert written.title == "AI硬件进入合规实操期"
+    # Verbatim chapterization check + Stage 6 multi-platform headline
+    assert written.title == "AI硬件合规落地：三家公司暂未回应，服务端效率先提速"
+    assert written.meta["headline"]["before"] == "AI硬件进入合规实操期"
+    assert written.meta["headline"]["douyin_title"] == "AI硬件合规落地，三家公司暂未回应"
+    assert written.meta["headline"]["cover_headline"] == "AI硬件合规落地"
+    assert written.meta["headline"]["applied"] is True
     assert [s["title"] for s in written.sections] == ["合规与关税风向", "服务端效率"]
     all_paras = [p["text"] for s in written.sections for p in s["paragraphs"]]
     assert all_paras == [
@@ -130,3 +141,24 @@ def test_autopilot_dispatch_order_prioritizes_news_over_deep_research():
     ordered = sorted([deep_older, news_newer], key=_run_dispatch_order)
     assert ordered[0] is news_newer
     assert ordered[1] is deep_older
+
+
+def test_narration_stance_broken_join_no_false_positive_and_reports_location():
+    # Normal Chinese "不是……第一，而是……" must NEVER trigger broken_join.
+    normal = "这周最反常识的一幕，不是哪家模型又拿了第一，而是地面数据中心还在为电和审批排队。"
+    assert not narration_stance.broken_join(normal)
+    assert narration_stance.defects(normal) == []
+
+    # True sentence-start dangling ordinal "第二，而……" still triggers and reports exact location.
+    broken_ver = {
+        "sections": [{"title": "价格对比", "paragraphs": [{"text": "第二，而 Gemini 在免费版里就有入口。"}]}],
+        "meta": {},
+    }
+    msg = narration_stance.narration_problem(broken_ver)
+    assert "第 1 节「价格对比」第 1 段" in msg
+    assert "第二，而" in msg
+
+    # decoupled_v1 scripts are exempt from legacy narration_stance hard gates.
+    v2_ver = {**broken_ver, "meta": {"generation": "decoupled_v1"}}
+    assert narration_stance.narration_problem(v2_ver) == ""
+    assert narration_stance.auto_approval_hold(v2_ver) == ""

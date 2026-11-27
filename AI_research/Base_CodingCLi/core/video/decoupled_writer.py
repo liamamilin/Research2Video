@@ -31,7 +31,9 @@ from .adapt import review as adapt_review
 logger = logging.getLogger(__name__)
 
 WRITER_NAME = "decoupled_v1"
-PROMPT_VERSION = "decoupled-v1.2"
+PROMPT_VERSION = "decoupled-v1.3"
+DOUYIN_TITLE_MAX = 30
+COVER_HEADLINE_MAX = 16
 
 _LABEL_ONLY_RE = re.compile(r"^[\*#\s]*(?:口播正文|正文|口播稿|正文内容)[\*#\s:：]*$")
 _TITLE_PREFIX_RE = re.compile(r"^[\*#\s]*(?:标题|主标题)[\*#\s:：]+")
@@ -311,6 +313,92 @@ def auto_chapterize(
     }
 
 
+def _clean_platform_title(text: str, *, max_len: int, allowed_numbers: set[str]) -> str:
+    cleaned = " ".join((text or "").split()).strip().strip("《》\"'“”")
+    if not cleaned or len(cleaned) > max_len:
+        return ""
+    if writer._numbers(cleaned) - allowed_numbers:
+        return ""
+    return cleaned
+
+
+def craft_headline(
+    client: LLMClient,
+    *,
+    title: str,
+    paragraphs: list[str],
+    is_digest: bool,
+) -> dict[str, Any]:
+    """Craft public multi-platform titles (Bilibili / Douyin / Cover) purely from settled narration.
+
+    Never alters a single character of the spoken body; uses soft editorial guidance rather
+    than rigid character-count boxes, while honoring platform/cover display limits.
+    """
+    narration_text = "\n\n".join(paragraphs)
+    allowed_numbers = writer._numbers(narration_text + "\n" + (title or ""))
+    mode_hint = (
+        "当前是一期【资讯速览合集】：\n"
+        "- 主标题严禁写成“这周被两头拧紧”“账单落到人头和资本账上”这类抽象周报综述腔。\n"
+        "- 要么单押本期最硬的 1 条具体事件（大主体 + 真实数字/动作 + 反差结果），要么把最强的 2 条具体事件直接并列写实。\n"
+        "- 抖音短标题与封面大字只打本期最强那 1 条的核心主体与数字，不要硬塞两条。"
+        if is_digest
+        else
+        "当前是一期【单题深度研究】：\n"
+        "- 主标题要直接亮出观众一眼认得的主角与真事（例如 SpaceX、FCC、英国央行、英伟达、华为 HBM、SAP 等），"
+        "把核心反差、机制或关键数字摆到台面上，让信息流里的路人 2 秒看懂讲什么。\n"
+        "- 不要写成缺主语的概念谜语、内部行话，也不要写成杂志专栏副标题。"
+    )
+    prompt = (
+        "你是中文科技与商业视频的资深标题编辑。下面是一篇已经定稿、绝不能改动正文的口播稿。\n"
+        "请只基于这篇定稿口播正文，产出高清晰度、零标题党、完全对齐正文口径的一稿三题：\n\n"
+        f"{mode_hint}\n\n"
+        "软原则：\n"
+        "1. **严格忠实于定稿正文**：标题里的每一个实体、数字和判断都必须来自下面这篇口播正文，绝不编造正文没有的数字，也绝不沿用正文里已经纠正掉的说法。\n"
+        "2. **不打哑谜、不堆行话**：优先用普通观众秒懂的具象名词和数字替代抽象概念。\n"
+        "3. **三个版本各司其职**：\n"
+        "   - `title`：B 站/通用主标题（清晰、有信息密度、自然顺口，不超过 80 字）。\n"
+        "   - `douyin_title`：抖音短标题（完整顺口、聚焦单一最强钩子，严格不超过 30 字）。\n"
+        "   - `cover_headline`：视频封面大字（极简醒目，提炼最强冲突或核心数字，严格不超过 16 字）。\n\n"
+        "请只输出严格 JSON（不要加解释或代码块外文字）：\n"
+        '{"title": "...", "douyin_title": "...", "cover_headline": "...", "reason": "一句话说明优化思路"}\n\n'
+        f"当前初稿标题：{title}\n\n"
+        f"====== 定稿口播正文 ======\n{narration_text}"
+    )
+    record: dict[str, Any] = {
+        "prompt_version": PROMPT_VERSION,
+        "before": title,
+        "title": title,
+        "douyin_title": "",
+        "cover_headline": "",
+        "applied": False,
+        "is_episode": bool(is_digest),
+        "reason": "",
+    }
+    try:
+        resp = client.chat([{"role": "user", "content": prompt}], temperature=0.45)
+        raw = (resp.content or "").strip()
+        m = re.search(r"\{.*\}", raw, flags=re.S)
+        if not m:
+            return record
+        data = json.loads(m.group(0))
+        cand_title = _clean_platform_title(str(data.get("title") or ""), max_len=80, allowed_numbers=allowed_numbers)
+        cand_dy = _clean_platform_title(str(data.get("douyin_title") or ""), max_len=DOUYIN_TITLE_MAX, allowed_numbers=allowed_numbers)
+        cand_cover = _clean_platform_title(str(data.get("cover_headline") or ""), max_len=COVER_HEADLINE_MAX, allowed_numbers=allowed_numbers)
+        if cand_title:
+            record["title"] = cand_title
+            record["applied"] = cand_title != title
+        if cand_dy:
+            record["douyin_title"] = cand_dy
+        if cand_cover:
+            record["cover_headline"] = cand_cover
+        record["reason"] = str(data.get("reason") or "").strip()
+    except CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - never fail script generation over headline crafting
+        logger.warning("decoupled_v1 craft_headline fallback: %s", exc)
+    return record
+
+
 def _persona_blocks(persona: dict) -> tuple[str, str]:
     if not persona or not persona.get("name"):
         return "", ""
@@ -426,6 +514,17 @@ def write(
         clean_title, paragraphs = clean_script_markdown(final_text)
         sections, chapter_receipt = auto_chapterize(client, clean_title, paragraphs)
         stage_seconds["chapterize"] = round(time.monotonic() - t5, 2)
+
+        # Stage 6: Dedicated public multi-platform headline crafting (never alters body)
+        t6 = time.monotonic()
+        headline_receipt = craft_headline(
+            client,
+            title=clean_title,
+            paragraphs=paragraphs,
+            is_digest=is_digest,
+        )
+        clean_title = headline_receipt["title"]
+        stage_seconds["headline"] = round(time.monotonic() - t6, 2)
     finally:
         client.close()
 
@@ -454,6 +553,7 @@ def write(
         "problems": lint_problems,
         "trusted_urls": trusted_count,
         "persona": persona.get("name", ""),
+        "headline": headline_receipt,
         "decoupled_v1": {
             "draft_chars": sc_draft,
             "rewritten_chars": sc_rew,

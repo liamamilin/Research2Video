@@ -49,7 +49,7 @@ _GAP_TAIL = re.compile(
 _ORDINAL = re.compile(r"^第[一二三四五六七八九十百零0-9]+$")
 _CONJUNCTION = ("而", "但", "但是", "所以", "不过", "并且")
 _LEADING_CONTRAST = re.compile(r"^而\s*")
-_BROKEN_JOIN = re.compile(r"第[一二三四五六七八九十百零0-9]+[，,]\s*而")
+_BROKEN_JOIN = re.compile(r"(?:^|[。！？；;\n]\s*)第[一二三四五六七八九十百零0-9]+[，,]\s*而(?!是)")
 
 #: "材料点了四个名字" / "公开材料说脚本未执行" — production sourcing said aloud.
 _SOURCE_ATTRIB = (
@@ -78,7 +78,7 @@ _NOTE = "口播去掉了自我免责或取材备忘。没有补「这次没有�
 REVIEW_REASON = "比较还缺对照组、样本量，或评测是否独立、条件有没有披露。已有的描述和范围可以留下，但不能当成可靠比较。请重写给观众的限制，不要编官方没公布。"
 BROKEN_REASON = "收窄后序号或转折接不上，没有把残句念出来。请重写这一处，不要编官方没公布，也不要把没写到说成不支持。"
 PROBLEM = "口播里还有取材备忘或收窄后接不上的残句。请重写这一处，不要编官方没公布，也不要把没写到说成不支持。"
-_SKIP_GENERATION = {"article_verbatim", "provided_narration"}
+_SKIP_GENERATION = {"article_verbatim", "provided_narration", "decoupled_v1"}
 
 
 def _protect(text: str) -> tuple[str, list[str]]:
@@ -374,6 +374,28 @@ def note(meta: dict, stance: dict | None) -> None:
         meta["narration_blocks_auto_approval"] = True
 
 
+def _locate_first_defect(version: dict) -> str:
+    """Return a concise human-readable pointer to the first defect in ``version``."""
+    sections = (version or {}).get("sections") or []
+    for si, section in enumerate(sections, start=1):
+        sec_title = str(section.get("title") or "").strip()
+        for pi, paragraph in enumerate(section.get("paragraphs") or [], start=1):
+            hits = defects(paragraph.get("text") or "")
+            if hits:
+                quote = str(hits[0].get("quote") or hits[0].get("sentence") or "").strip()
+                if len(quote) > 60:
+                    quote = quote[:60] + "…"
+                head = f"第 {si} 节「{sec_title}」第 {pi} 段" if sec_title else f"第 {si} 节第 {pi} 段"
+                return f"问题位置：{head}「{quote}」" if quote else f"问题位置：{head}"
+    meta = (version or {}).get("meta") or {}
+    for item in meta.get("narration_unresolved") or []:
+        if isinstance(item, dict) and item.get("section") is not None and item.get("paragraph") is not None:
+            si = int(item["section"]) + 1
+            pi = int(item["paragraph"]) + 1
+            return f"问题位置：第 {si} 节第 {pi} 段"
+    return ""
+
+
 def spoken_defects(version: dict) -> bool:
     sections = (version or {}).get("sections") or []
     return any(defects(paragraph.get("text") or "")
@@ -397,7 +419,8 @@ def narration_problem(version: dict, *, rendering: bool = False) -> str:
         "narration_unresolved", "narration_gaps", "narration_blocks_auto_approval", "narration_stance"))
     if rendering and not tracked:
         return ""
-    return PROBLEM
+    loc = _locate_first_defect(version)
+    return f"{PROBLEM}（{loc}）" if loc else PROBLEM
 
 
 def auto_approval_hold(version: dict) -> str:
@@ -405,8 +428,10 @@ def auto_approval_hold(version: dict) -> str:
     if _exempt(version):
         return ""
     meta = (version or {}).get("meta") or {}
+    loc = _locate_first_defect(version)
+    suffix = f"（{loc}）" if loc else ""
     if meta.get("narration_blocks_auto_approval"):
-        return "文稿还有会改变结论的证据缺口，没有自动定稿，也没有出片。请重写这一处，不要编官方没公布。"
+        return f"文稿还有会改变结论的证据缺口，没有自动定稿，也没有出片。请重写这一处，不要编官方没公布。{suffix}"
     if meta.get("narration_unresolved") or spoken_defects(version):
-        return "文稿还有取材备忘或收窄后接不上的句子，没有自动定稿，也没有出片。请重写这一处，不要编官方没公布。"
+        return f"文稿还有取材备忘或收窄后接不上的句子，没有自动定稿，也没有出片。请重写这一处，不要编官方没公布。{suffix}"
     return ""
