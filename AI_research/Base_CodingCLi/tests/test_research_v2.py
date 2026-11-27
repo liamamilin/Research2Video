@@ -201,7 +201,7 @@ def test_engine_skips_quiet_news_scan_without_writing_markdown(tmp_path: Path, m
     assert StateManager.get("v2_gray/quiet_scan")["last_status"] == "skipped"
 
 
-def test_upstream_brief_tracks_consumed_titles_and_staleness(tmp_path: Path):
+def test_upstream_briefs_loads_all_same_day_and_rejects_stale(tmp_path: Path):
     ptr = research_v2._candidates_pointer(str(tmp_path), "v2_gray/ai_news_digest_v2")
     research_v2._save_receipt(ptr, {
         "job": "v2_gray/ai_news_digest_v2",
@@ -213,20 +213,93 @@ def test_upstream_brief_tracks_consumed_titles_and_staleness(tmp_path: Path):
         "consumed_titles": [],
     })
 
-    first = research_v2._load_upstream_brief(str(tmp_path), "v2_gray/ai_news_digest_v2", today="2026-11-27")
-    assert first is not None and first["title"] == "选题甲"
+    ran_today, batch = research_v2._load_upstream_briefs(str(tmp_path), "v2_gray/ai_news_digest_v2", today="2026-11-27")
+    assert ran_today is True
+    assert [c["title"] for c in batch] == ["选题甲", "选题乙"]
 
-    second = research_v2._load_upstream_brief(str(tmp_path), "v2_gray/ai_news_digest_v2", today="2026-11-27")
-    assert second is not None and second["title"] == "选题乙"
+    # Same-day re-run sees ran_today=True with empty list (all consumed), so it won't re-run or force a self-scan.
+    ran_again, batch_again = research_v2._load_upstream_briefs(str(tmp_path), "v2_gray/ai_news_digest_v2", today="2026-11-27")
+    assert ran_again is True
+    assert batch_again == []
 
-    third = research_v2._load_upstream_brief(str(tmp_path), "v2_gray/ai_news_digest_v2", today="2026-11-27")
-    assert third is None
-
-    # Stale pointer (>2 days old) is ignored so deep_research falls back to a fresh 7-day scan.
+    # Previous day's pointer is ignored (same-day timeliness only).
     research_v2._save_receipt(ptr, {
         "job": "v2_gray/ai_news_digest_v2",
-        "date": "2026-11-20",
-        "candidates": [{"index": 1, "title": "旧选题", "brief": "旧简报" * 10}],
+        "date": "2026-11-26",
+        "candidates": [{"index": 1, "title": "昨日旧选题", "brief": "旧简报" * 10}],
         "consumed_titles": [],
     })
-    assert research_v2._load_upstream_brief(str(tmp_path), "v2_gray/ai_news_digest_v2", today="2026-11-27") is None
+    ran_stale, batch_stale = research_v2._load_upstream_briefs(str(tmp_path), "v2_gray/ai_news_digest_v2", today="2026-11-27")
+    assert ran_stale is False
+    assert batch_stale == []
+
+
+def test_engine_writes_multiple_deep_reports_on_busy_day_and_skips_when_upstream_empty(tmp_path: Path, monkeypatch):
+    from datetime import datetime
+    from core import state as state_mod
+    from core.engine import ResearchEngine
+    from core.video import topic_store
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "system.yaml").write_text("gather:\n  opencode_cli:\n    enabled: true\n", encoding="utf-8")
+    (tmp_path / "jobs" / "v2_gray").mkdir(parents=True)
+    (tmp_path / "jobs" / "v2_gray" / "multi_deep.yaml").write_text(
+        "name: Multi Deep\nenabled: true\nresearch_mode: deep_research_v1\n"
+        "upstream_scan_job: v2_gray/ai_news_digest_v2\ntopic: AI\n"
+        "prompt: deep\noutput: output/v2_gray/{date}_multi_deep.md\n",
+        encoding="utf-8",
+    )
+    state_mod.use_state_dir(str(tmp_path / "state"))
+    monkeypatch.setattr("core.opencode_cli.available", lambda cfg=None: True)
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    ptr = research_v2._candidates_pointer(str(tmp_path), "v2_gray/ai_news_digest_v2")
+    research_v2._save_receipt(ptr, {
+        "job": "v2_gray/ai_news_digest_v2",
+        "date": today,
+        "candidates": [
+            {"index": 1, "title": "大题一", "brief": "大题一简报内容" * 12},
+            {"index": 2, "title": "大题二", "brief": "大题二简报内容" * 12},
+            {"index": 3, "title": "水题三", "brief": "水题三简报内容" * 12},
+        ],
+        "consumed_titles": [],
+    })
+
+    def fake_opencode(prompt, **kwargs):
+        if "【第二步：单题深度研究】" in prompt:
+            if "大题一" in prompt:
+                return ("# 深度报告一\n" + ("一手数据详述 [A](https://example.com/1)。" * 40), {"model": "m", "usage": {"total_tokens": 100}})
+            if "大题二" in prompt:
+                return ("# 深度报告二\n" + ("一手数据详述 [B](https://example.com/2)。" * 40), {"model": "m", "usage": {"total_tokens": 100}})
+            return ("# 水报告三\n" + ("过期旧闻 [C](https://example.com/3)。" * 40), {"model": "m", "usage": {"total_tokens": 50}})
+        if "【第三步：独立洁净审稿】" in prompt:
+            if "水报告三" in prompt:
+                return ("VERDICT: DROP\nSUMMARY: 旧闻不可挽救。" + ("x" * 90), {"model": "m", "usage": {"total_tokens": 30}})
+            return ("VERDICT: PASS\nSUMMARY: 事实核验通过。" + ("x" * 90), {"model": "m", "usage": {"total_tokens": 30}})
+        raise AssertionError(f"Unexpected prompt: {prompt[:80]}")
+
+    monkeypatch.setattr("core.research_v2.opencode_cli.run", fake_opencode)
+
+    eng = ResearchEngine(
+        config_dir=str(tmp_path / "config"),
+        jobs_dir=str(tmp_path / "jobs"),
+        workspace_dir=str(tmp_path),
+    )
+    out = eng.run_job("v2_gray/multi_deep")
+    assert out is not None
+
+    md_files = sorted((tmp_path / "output" / "v2_gray").glob("*.md"))
+    assert len(md_files) == 2
+    for md in md_files:
+        assert Path(str(md) + ".report.json").is_file()
+
+    # Downstream whole_source discovers BOTH same-day reports for independent video creation.
+    src = topic_store.whole_source(str(tmp_path / "jobs"), "v2_gray/multi_deep")
+    discovered = topic_store.all_report_files(src, str(tmp_path))
+    assert len(discovered) == 2
+
+    # Second run same day respects today's already-consumed upstream pointer -> skips without calling OpenCode.
+    monkeypatch.setattr("core.research_v2.opencode_cli.run", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call opencode")))
+    out2 = eng.run_job("v2_gray/multi_deep")
+    assert out2 is None

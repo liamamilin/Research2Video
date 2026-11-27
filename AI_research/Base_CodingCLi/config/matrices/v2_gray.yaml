@@ -9,6 +9,6 @@ render:
   video_speed: 1.25
 content:
   name: v2 内容引擎灰度
-  role: gray
+  role: domain
   audience: 关心 AI 与科技商业真实变化、希望看清主线与一手账本的中文观众
   status: configured

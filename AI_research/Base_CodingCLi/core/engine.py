@@ -616,6 +616,37 @@ class ResearchEngine:
                     job_name, report_path, len(cleaned),
                 )
                 print(f"  [{job_name}] Done → {report_path}")
+                for extra in (pipeline_receipt or {}).get("extra_reports") or []:
+                    extra_body = (extra.get("report") or "").strip()
+                    if not extra_body:
+                        continue
+                    extra_actual = self._save_output(extra_body, output_path)
+                    publish(os.path.abspath(extra_actual), self.workspace_dir)
+                    extra_rel = self._output_reference(extra_actual)
+                    extra_citation = self._check_citations(extra_body, agent)
+                    self._register_events(job.get("_file", job_name), extra_rel, extra_body)
+                    try:
+                        from .report_meta import append_record as _append_extra_record
+
+                        _append_extra_record(
+                            extra_rel,
+                            job_name,
+                            usage={},
+                            duration_seconds=round(time.time() - start_time, 1),
+                            extra={
+                                "citation_check": extra_citation,
+                                "opencode_pipeline": {
+                                    "mode": pipeline_receipt.get("mode"),
+                                    "version": pipeline_receipt.get("version"),
+                                    "topic_count": pipeline_receipt.get("topic_count"),
+                                    "artifact_path": pipeline_receipt.get("artifact_path"),
+                                },
+                            },
+                        )
+                    except Exception as exc:  # noqa: BLE001 - metadata is optional
+                        logger.debug("extra report metadata skipped: %s", exc)
+                    logger.info("Job '%s' extra report → %s (%d bytes)", job_name, extra_rel, len(extra_body))
+                    print(f"  [{job_name}] Done (extra) → {extra_rel}")
                 output_path = actual_path  # use actual path for state
 
                 elapsed = time.time() - start_time
@@ -887,7 +918,7 @@ class ResearchEngine:
         return urls
 
 
-    def _reported_events(self, job_name: Optional[str] = None) -> str:
+    def _reported_events(self, job_name: Optional[str] = None, *, limit: Optional[int] = None) -> str:
         """Sources already reported in recent rounds (suppress duplicates)."""
         try:
             sys_cfg = getattr(self, "sys", None) or {}
@@ -900,7 +931,7 @@ class ResearchEngine:
                 os.path.join(getattr(self, "workspace_dir", "."), "state"))
             return events.reported_block(
                 days=int(cfg.get("days", 7)),
-                limit=int(cfg.get("limit", 15)),
+                limit=int(limit if limit is not None else cfg.get("limit", 15)),
                 # other matrices' sources: a medical round must not make AI skip its news, nor the other way round
                 exclude_jobs=getattr(self, "_events_exclude", None),
                 prefer_job=job_name or getattr(self, "_current_job_key", None),

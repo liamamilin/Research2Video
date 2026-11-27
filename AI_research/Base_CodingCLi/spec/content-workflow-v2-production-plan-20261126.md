@@ -109,6 +109,11 @@
 | Job | 托管计划 ID | Cron | 未来两天触发时间 | 自动出片 | 自动发布 |
 | --- | --- | --- | --- | --- | --- |
 | `v2_gray/ai_news_digest_v2` | `314afdf243be49e4b470f694ca118d26` | `0 13 * * *` | 11-27 13:00、11-28 13:00 | 是（`auto: 1`，含 LINTHESIS 品牌包装） | **否**（B站/抖音 `excluded_jobs` 已命中，其它平台无自动投稿循环） |
-| `v2_gray/ai_deep_research_v2` | `27ca1d919c2e40b599eb2ebfcd954030` | `0 15 * * *` | 11-27 15:00、11-28 15:00 | 是（`auto: 1`，含 LINTHESIS 品牌包装） | **否**（同上） |
+| `v2_gray/ai_deep_research_v2` | `27ca1d919c2e40b599eb2ebfcd954030` | `30 13 * * *` | 11-27 13:30、11-28 13:30 | 是（`auto: 1`，含 LINTHESIS 品牌包装） | **否**（同上） |
 
 - 同时补齐 `core/schedule_runner.py` 对 `news_scan_v1`/`deep_research_v1` 返回 `skipped`（静默日 `NO_MATERIAL_UPDATES` 或三审 `DROP`）的状态识别，避免误判失败触发无意义重试。
+- **2026-11-27 11:42 去硬约束更新**：
+  1. 去掉 `deep_research_v1` 每次只取 Top-1 的硬截断，改为消费当天上游扫描出的**全部**未研究深度候选（每题完全隔离跑 4 步深挖+审稿+修补，同日多份报告自动落成 `_1.md` / `_2.md` 并分别触发独立出片，仅认当天新鲜候选不隔夜硬顺延）。
+  2. 去掉 `NEWS_SCAN_PROMPT`、`DEEP_DIVE_PROMPT`、`auto_chapterize` 和 `news_digest_v2.yaml` 描述中的数量/句数/分钟/章节数硬区间（`1–3 个`、`7–10 分钟`、`2–4 句`、`2–6 章`、`3–4 分钟` 等）。
+  3. 放宽 `research_v2` 读取跨日避重记录的 `limit` 到 `100`（不再受全局 `limit=15` 硬截断）。
+  4. 深度研究排期提前到 `13:30`（紧随 `13:00` 扫描之后，缩短当天时效延迟）；修正 `config/matrices/v2_gray.yaml` 的 `content.role` 为 `domain`。

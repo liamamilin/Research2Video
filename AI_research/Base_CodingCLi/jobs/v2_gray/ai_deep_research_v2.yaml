@@ -10,7 +10,7 @@ language: "zh"
 schedule:
   type: "manual"
 runtime:
-  timeout_seconds: 5400
+  timeout_seconds: 7200
   v2_scan_timeout_seconds: 900
   v2_deep_timeout_seconds: 1200
   v2_review_timeout_seconds: 900

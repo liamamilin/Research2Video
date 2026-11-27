@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -65,13 +66,13 @@ NEWS_SCAN_PROMPT = """今天是 {date}。
 1. 覆盖面：尽量兼顾头部机构/公司一手动作、行业数据/财报/论文/实测、争议/风险/反面事件、商业化/成本/政策/标准变化。某切面本窗口没有新动态就写“本窗口未发现”，绝不硬凑。
 2. 日期纪律：每张卡的“发生日期”必须是你在原始页面上读到的发布/披露/发生日期，严格区分事件发生日与媒体二次报道日（播客/采访/论文注意区分录制/提交日与页面发布日）；窗口前的旧闻绝不进候选卡。每张卡标注【已读原页】或【仅见搜索摘要】。
 3. 宁缺毋滥（允许冷清期）：有多少真正有信息增量的新动态就写几张卡，绝不为凑数拉旧闻或公关通稿。如果整个窗口确实没有任何够分量的新动态，请在「二、候选资讯卡」下明确写 `NO_MATERIAL_UPDATES`。
-4. 每张候选卡包含：标题（续集标 `【续集】`）；发生日期及核实程度；核心事实（2–4 句，含关键数字/主体/机制）；初步看点（1 句话）；1–2 个一手优先来源链接。
+4. 每张候选卡包含：标题（续集标 `【续集】`）；发生日期及核实程度；说清核心事实（含关键数字/主体/机制）；初步看点；附一手优先来源链接。
 
-三、深度研究推荐（可选，宁缺毋滥）
-仅当本窗口确有值得花 7–10 分钟做一手深挖的反常识选题时，列出 1–3 个（依次标 `### 选题 1：`、`### 选题 2：`），没有够格的就写“本窗口无新增深度研究推荐”。每题写清：
+三、深度研究推荐（可选，宁缺毋滥，不设数量配额）
+仅当本窗口确有值得做独立深度研究的反常识且有时效价值的选题时，有多少真正够格的独立大题就列多少个（依次标 `### 选题 1：`、`### 选题 2：`……），没有够格的就写“本窗口无新增深度研究推荐”；既不为凑数硬加，也不因已经列了 1 个而漏掉同日同样够硬的其他独立大题。每题写清：
 - 一句话核心张力（表面看是什么 vs 真正值得拆解的机制/矛盾是什么）
-- 可挖性检查（已确认可打开并读到正文/数据的至少 2 个一手来源 + 缺失数据）
-- 下一步深挖必须正面回答的 3 个硬问题（至少 1 个涉及反例、成本、边界或风险）
+- 可挖性检查（已确认可打开并读到正文/数据的一手来源 + 缺失数据）
+- 下一步深挖必须正面回答的关键硬问题（包含反例、成本、边界或风险维度）
 
 四、输出结构（严格保留以下二级标题方便下游自动读取，严禁调用 write/edit 工具创建或修改任何本地文件）
 - `## 一、覆盖角度速览`
@@ -92,7 +93,7 @@ DEEP_DIVE_PROMPT = """今天是 {date}。
 1. **逐一正面回答简报里的硬问题**：用一手原始数据、条款、机制和对比把张力拆透；不要回避反例、边界、口径差异或未公开的缺失项。
 2. **一手核实与日期纪律**：关键数字、引号原话、发布/生效/录制日期尽量回到原始一手页面核对并附带可点击 Markdown 链接 `[来源名](https://...)`；拿不到一手或被付费墙挡住的，明确标出核实程度，绝不脑补编造。
 3. **关键数值与单位换算必须用脚本验算**：文中涉及跨币种/量级换算（特别注意英文 `1 billion = 10 亿`，绝不能漏零写成 1 亿）、百分比变化、倍数或成本账时，优先用 bash/python 算一遍核实无误后再落笔。
-4. **不要写成新闻汇编或口播稿**：写出一份逻辑严密、证据扎实、可直接支撑 7–10 分钟深度研究视频的中文深度研究报告。结构自然清晰，包含：核心结论、核心机制与证据拆解、反例与边界/未核实缺口、以及文末完整的来源清单。
+4. **不要写成新闻汇编或口播稿**：写出一份逻辑严密、证据扎实、可直接支撑一期深度研究视频的中文深度研究报告（篇幅由机制复杂度和证据密度自然决定，不注水也不硬砍）。结构自然清晰，包含：核心结论、核心机制与证据拆解、反例与边界/未核实缺口、以及文末完整的来源清单。
 5. **不要写入任何本地文件**：直接把完整 Markdown 研究报告输出在最终回复中。
 
 请用中文输出。
@@ -334,40 +335,61 @@ def _save_receipt(path: Path, payload: dict) -> str:
     return str(path)
 
 
-def _load_upstream_brief(
+DEFAULT_REPORTED_EVENTS_LIMIT = 100
+
+
+def _read_reported_events(engine: Any, job_key: str) -> str:
+    fn = getattr(engine, "_reported_events", None)
+    if not callable(fn):
+        return ""
+    try:
+        return str(fn(job_key, limit=DEFAULT_REPORTED_EVENTS_LIMIT) or "")
+    except TypeError:
+        return str(fn(job_key) or "")
+
+
+def _load_upstream_briefs(
     workspace_dir: str,
     upstream_job: str,
     *,
     today: str | None = None,
-    max_age_days: int = 2,
-) -> dict[str, str] | None:
+) -> tuple[bool, list[dict[str, str]]]:
+    """Load ALL unconsumed deep-research candidates from today's upstream scan.
+
+    Returns ``(ran_today, picked_candidates)``.
+    - Only same-day candidates (``data["date"] == today``) are eligible so time-sensitive
+      topics are never carried over into stale days.
+    - When today's upstream scan already ran with zero new candidates (or all were
+      already consumed), returns ``(True, [])`` so the deep-research job respects
+      today's scan instead of running a redundant self-scan.
+    """
     ptr = _candidates_pointer(workspace_dir, upstream_job)
     if not ptr.is_file():
-        return None
+        return False, []
     try:
         data = json.loads(ptr.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return None
-    if today and data.get("date"):
-        try:
-            age = (datetime.strptime(today, "%Y-%m-%d") - datetime.strptime(str(data["date"]), "%Y-%m-%d")).days
-            if age > max_age_days:
-                return None
-        except ValueError:
-            pass
+        return False, []
+    if today and str(data.get("date") or "") != today:
+        return False, []
     consumed = {str(t).strip() for t in (data.get("consumed_titles") or []) if str(t).strip()}
     cands = data.get("candidates") or []
+    picked: list[dict[str, str]] = []
+    new_titles: list[str] = []
     for cand in cands:
         if not isinstance(cand, dict) or not str(cand.get("brief") or "").strip():
             continue
         title = str(cand.get("title") or "").strip()
         if title and title in consumed:
             continue
+        picked.append(cand)
         if title:
-            updated_consumed = [*list(data.get("consumed_titles") or []), title][-30:]
-            _save_receipt(ptr, {**data, "consumed_titles": updated_consumed})
-        return cand
-    return None
+            consumed.add(title)
+            new_titles.append(title)
+    if new_titles:
+        updated_consumed = [*list(data.get("consumed_titles") or []), *new_titles][-60:]
+        _save_receipt(ptr, {**data, "consumed_titles": updated_consumed})
+    return True, picked
 
 
 # ---------------------------------------------------------------------------
@@ -400,7 +422,7 @@ def _run_news_scan(
     t0 = time.time()
     today = engine._now().strftime("%Y-%m-%d") if hasattr(engine, "_now") else datetime.now().strftime("%Y-%m-%d")
     job_key = str(job.get("_file") or job.get("name") or "news_scan")
-    reported = engine._reported_events(job_key) if hasattr(engine, "_reported_events") else ""
+    reported = _read_reported_events(engine, job_key)
     reported_text = reported.strip() or "（近期无已报记录）"
 
     prompt = (
@@ -477,6 +499,80 @@ def _run_news_scan(
     return clean_report, "", receipt
 
 
+def _dive_one_topic(
+    *,
+    brief: str,
+    title: str,
+    today: str,
+    gather_cfg: dict,
+    model: str | None,
+    deep_timeout: int,
+    review_timeout: int,
+    cancel_token=None,
+    progress_cb=None,
+) -> dict[str, Any]:
+    """Run isolated Stages 2 -> 3 -> 4 for a single deep-research brief."""
+    topic_usage: dict[str, Any] = {}
+    topic_stages: dict[str, Any] = {}
+
+    # Stage 2: Unbudgeted single-topic deep dive
+    if callable(progress_cb):
+        progress_cb({"type": "phase", "phase": "deep_research_step2_dive"})
+    p2 = DEEP_DIVE_PROMPT.replace("{date}", today).replace("{brief}", brief)
+    draft_report, s2_meta = _run_opencode_with_retry(
+        p2, gather_cfg=gather_cfg, model=model, timeout=deep_timeout,
+        cancel_token=cancel_token, attempts=2, min_chars=600, stage="step2_deep_dive",
+    )
+    _merge_usage(topic_usage, s2_meta)
+    topic_stages["step2_deep_dive"] = {"meta": s2_meta, "chars": len(draft_report)}
+
+    # Stage 3: Clean-context independent review
+    if callable(progress_cb):
+        progress_cb({"type": "phase", "phase": "deep_research_step3_review"})
+    p3 = REVIEW_PROMPT.replace("{date}", today).replace("{draft_report}", draft_report)
+    review_text, s3_meta = _run_opencode_with_retry(
+        p3, gather_cfg=gather_cfg, model=model, timeout=review_timeout,
+        cancel_token=cancel_token, attempts=2, min_chars=80, stage="step3_review",
+    )
+    _merge_usage(topic_usage, s3_meta)
+    verdict, summary = parse_review_verdict(review_text)
+    topic_stages["step3_review"] = {"meta": s3_meta, "verdict": verdict, "summary": summary, "text": review_text}
+
+    final_report = draft_report
+    status = "ok"
+    if verdict == "DROP":
+        status = "dropped"
+        final_report = ""
+    elif verdict == "PATCH":
+        # Stage 4: Author verification & single-round patch
+        if callable(progress_cb):
+            progress_cb({"type": "phase", "phase": "deep_research_step4_patch"})
+        p4 = (
+            PATCH_PROMPT
+            .replace("{date}", today)
+            .replace("{draft_report}", draft_report)
+            .replace("{review_text}", review_text)
+        )
+        final_report, s4_meta = _run_opencode_with_retry(
+            p4, gather_cfg=gather_cfg, model=model, timeout=deep_timeout,
+            cancel_token=cancel_token, attempts=2, min_chars=600, stage="step4_patch",
+        )
+        _merge_usage(topic_usage, s4_meta)
+        topic_stages["step4_patch"] = {"meta": s4_meta, "chars": len(final_report)}
+
+    return {
+        "title": title,
+        "brief": brief,
+        "status": status,
+        "verdict": verdict,
+        "review_summary": summary,
+        "report": final_report,
+        "urls": sorted(extract_urls(final_report)) if final_report else [],
+        "stages": topic_stages,
+        "usage": topic_usage,
+    }
+
+
 def _run_deep_research(
     engine: Any,
     job: dict,
@@ -492,26 +588,44 @@ def _run_deep_research(
     deep_timeout = _timeout_for(job, gather_cfg, "v2_deep_timeout_seconds", DEFAULT_DEEP_TIMEOUT)
     review_timeout = _timeout_for(job, gather_cfg, "v2_review_timeout_seconds", DEFAULT_REVIEW_TIMEOUT)
     cancel_token = getattr(engine, "_cancel", None)
+    progress_cb = getattr(engine, "_progress", None)
 
     usage: dict[str, Any] = {}
     stages: dict[str, Any] = {}
 
-    # Stage 1: Resolve brief (explicit -> upstream scan pointer -> fresh 7-day scan)
-    brief = str(job.get("topic_brief") or "").strip()
-    brief_source = "job_topic_brief" if brief else ""
-    if not brief and job.get("upstream_scan_job"):
-        picked = _load_upstream_brief(
+    # Stage 1: Resolve ALL briefs for today (explicit -> today's upstream scan -> fresh scan)
+    briefs: list[dict[str, str]] = []
+    brief_source = ""
+    explicit_brief = str(job.get("topic_brief") or "").strip()
+    if explicit_brief:
+        briefs = [{"title": str(job.get("name") or "指定选题"), "brief": explicit_brief}]
+        brief_source = "job_topic_brief"
+    elif job.get("upstream_scan_job"):
+        ran_today, picked = _load_upstream_briefs(
             getattr(engine, "workspace_dir", "."),
             str(job["upstream_scan_job"]),
             today=today,
         )
-        if picked and picked.get("brief"):
-            brief = str(picked["brief"])
+        if ran_today:
+            briefs = picked
             brief_source = f"upstream:{job['upstream_scan_job']}"
-    if not brief:
-        if hasattr(engine, "_progress"):
-            engine._progress({"type": "phase", "phase": "deep_research_step1_scan"})
-        reported = engine._reported_events(job_key) if hasattr(engine, "_reported_events") else ""
+            if not briefs:
+                receipt_path = Path(output_path).with_suffix(".research-receipt.json")
+                saved = _save_receipt(receipt_path, {
+                    "mode": DEEP_RESEARCH_MODE, "version": VERSION, "date": today,
+                    "job": job_key, "status": "no_material_updates",
+                    "brief_source": brief_source, "stages": stages, "usage": usage,
+                })
+                return "", "", {
+                    "mode": DEEP_RESEARCH_MODE, "version": VERSION, "status": "no_material_updates",
+                    "topic_count": 0, "artifact_path": saved, "urls": [], "usage": usage,
+                    "elapsed_seconds": round(time.time() - t0, 2),
+                }
+
+    if not briefs:
+        if callable(progress_cb):
+            progress_cb({"type": "phase", "phase": "deep_research_step1_scan"})
+        reported = _read_reported_events(engine, job_key)
         p1 = (
             NEWS_SCAN_PROMPT
             .replace("{date}", today)
@@ -535,55 +649,88 @@ def _run_deep_research(
             return "", "", {
                 "mode": DEEP_RESEARCH_MODE, "version": VERSION, "status": "no_material_updates",
                 "topic_count": 0, "artifact_path": saved, "urls": [], "usage": usage,
+                "elapsed_seconds": round(time.time() - t0, 2),
             }
-        brief = parsed["deep_candidates"][0]["brief"]
-        brief_source = "step1_top1"
+        briefs = parsed["deep_candidates"]
+        brief_source = "step1_all"
 
-    # Stage 2: Unbudgeted single-topic deep dive
-    if hasattr(engine, "_progress"):
-        engine._progress({"type": "phase", "phase": "deep_research_step2_dive"})
-    p2 = DEEP_DIVE_PROMPT.replace("{date}", today).replace("{brief}", brief)
-    draft_report, s2_meta = _run_opencode_with_retry(
-        p2, gather_cfg=gather_cfg, model=model, timeout=deep_timeout,
-        cancel_token=cancel_token, attempts=2, min_chars=600, stage="step2_deep_dive",
-    )
-    _merge_usage(usage, s2_meta)
-    stages["step2_deep_dive"] = {"meta": s2_meta, "chars": len(draft_report)}
+    # Run Stages 2 -> 3 -> 4 independently for EVERY selected brief (no artificial 1/day cap).
+    def _run_one(item: dict[str, str]) -> dict[str, Any]:
+        return _dive_one_topic(
+            brief=str(item.get("brief") or ""),
+            title=str(item.get("title") or ""),
+            today=today,
+            gather_cfg=gather_cfg,
+            model=model,
+            deep_timeout=deep_timeout,
+            review_timeout=review_timeout,
+            cancel_token=cancel_token,
+            progress_cb=progress_cb,
+        )
 
-    # Stage 3: Clean-context independent review
-    if hasattr(engine, "_progress"):
-        engine._progress({"type": "phase", "phase": "deep_research_step3_review"})
-    p3 = REVIEW_PROMPT.replace("{date}", today).replace("{draft_report}", draft_report)
-    review_text, s3_meta = _run_opencode_with_retry(
-        p3, gather_cfg=gather_cfg, model=model, timeout=review_timeout,
-        cancel_token=cancel_token, attempts=2, min_chars=80, stage="step3_review",
-    )
-    _merge_usage(usage, s3_meta)
-    verdict, summary = parse_review_verdict(review_text)
-    stages["step3_review"] = {"meta": s3_meta, "verdict": verdict, "summary": summary, "text": review_text}
+    topic_results: list[dict[str, Any]] = []
+    if len(briefs) == 1:
+        topic_results.append(_run_one(briefs[0]))
+    else:
+        max_workers = min(2, len(briefs))
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="v2-deep") as pool:
+            futs = [(item, pool.submit(_run_one, item)) for item in briefs]
+            for item, fut in futs:
+                try:
+                    topic_results.append(fut.result())
+                except CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one failed topic must not drop sibling topics
+                    logger.warning("research_v2 deep topic '%s' failed: %s", item.get("title"), exc)
+                    topic_results.append({
+                        "title": str(item.get("title") or ""),
+                        "brief": str(item.get("brief") or ""),
+                        "status": "failed",
+                        "verdict": "FAILED",
+                        "review_summary": str(exc),
+                        "report": "",
+                        "urls": [],
+                        "stages": {},
+                        "usage": {},
+                    })
 
-    final_report = draft_report
-    status = "ok"
-    if verdict == "DROP":
+    for tr in topic_results:
+        _merge_usage(usage, {"usage": tr.get("usage") or {}})
+
+    passed = [tr for tr in topic_results if tr["status"] == "ok" and tr.get("report")]
+    all_urls = sorted({u for tr in passed for u in (tr.get("urls") or [])})
+
+    if passed:
+        status = "ok"
+        primary = passed[0]
+        final_report = primary["report"]
+        verdict = primary["verdict"]
+        summary = primary["review_summary"]
+        extra_reports = [
+            {
+                "title": tr["title"],
+                "brief": tr["brief"],
+                "verdict": tr["verdict"],
+                "review_summary": tr["review_summary"],
+                "report": tr["report"],
+                "urls": tr["urls"],
+            }
+            for tr in passed[1:]
+        ]
+    else:
+        any_dropped = any(tr["status"] == "dropped" for tr in topic_results)
+        if not any_dropped and any(tr["status"] == "failed" for tr in topic_results):
+            raise RuntimeError("; ".join(tr["review_summary"] for tr in topic_results if tr["status"] == "failed"))
         status = "dropped"
         final_report = ""
-    elif verdict == "PATCH":
-        # Stage 4: Author verification & single-round patch
-        if hasattr(engine, "_progress"):
-            engine._progress({"type": "phase", "phase": "deep_research_step4_patch"})
-        p4 = (
-            PATCH_PROMPT
-            .replace("{date}", today)
-            .replace("{draft_report}", draft_report)
-            .replace("{review_text}", review_text)
-        )
-        final_report, s4_meta = _run_opencode_with_retry(
-            p4, gather_cfg=gather_cfg, model=model, timeout=deep_timeout,
-            cancel_token=cancel_token, attempts=2, min_chars=600, stage="step4_patch",
-        )
-        _merge_usage(usage, s4_meta)
-        stages["step4_patch"] = {"meta": s4_meta, "chars": len(final_report)}
+        verdict = "DROP"
+        summary = "；".join(tr["review_summary"] for tr in topic_results if tr.get("review_summary"))
+        extra_reports = []
 
+    stages["topics"] = [
+        {k: v for k, v in tr.items() if k != "report"}
+        for tr in topic_results
+    ]
     receipt_path = Path(output_path).with_suffix(".research-receipt.json")
     saved = _save_receipt(receipt_path, {
         "mode": DEEP_RESEARCH_MODE,
@@ -592,7 +739,9 @@ def _run_deep_research(
         "job": job_key,
         "status": status,
         "brief_source": brief_source,
-        "brief": brief,
+        "candidate_count": len(briefs),
+        "passed_count": len(passed),
+        "brief": briefs[0].get("brief", "") if briefs else "",
         "verdict": verdict,
         "review_summary": summary,
         "elapsed_seconds": round(time.time() - t0, 2),
@@ -600,17 +749,17 @@ def _run_deep_research(
         "usage": usage,
     })
 
-    urls = sorted(extract_urls(final_report)) if final_report else []
     receipt = {
         "mode": DEEP_RESEARCH_MODE,
         "version": VERSION,
         "status": status,
         "verdict": verdict,
         "review_summary": summary,
-        "topic_count": 1 if final_report else 0,
+        "topic_count": len(passed),
         "artifact_path": saved,
-        "urls": urls,
+        "urls": all_urls,
         "usage": usage,
         "elapsed_seconds": round(time.time() - t0, 2),
+        "extra_reports": extra_reports,
     }
     return final_report, "", receipt
