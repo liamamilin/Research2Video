@@ -1,0 +1,9 @@
+# v2 双轨灰度生产配置（托管排期灰度 Job，已加入 B站/抖音 excluded_jobs 不自动投稿）
+name: 深度研究（v2 灰度单条）
+job: v2_gray/ai_deep_research_v2
+recipe: deep_research_v2
+audience: general
+auto: 1
+render:
+  video_speed: 1.25
+  voice_id: voxcpm_anchor

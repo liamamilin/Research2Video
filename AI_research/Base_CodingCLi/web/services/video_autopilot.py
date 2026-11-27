@@ -720,6 +720,20 @@ def _fail(item: dict, note: str) -> dict:
 
 # --- the tick --------------------------------------------------------------
 
+def _run_dispatch_order(run: dict) -> tuple[int, str]:
+    """Keep short/time-sensitive batches (e.g. news digests) ahead of long deep-research renders."""
+    spec = run.get("spec") or {}
+    job = str(spec.get("job") or "").lower()
+    picks = spec.get("picks") or []
+    is_deep = (
+        "deep_research" in job
+        or "deep_dive" in job
+        or any("deep_research" in str(p.get("column") or "").lower() or "deep_dive" in str(p.get("column") or "").lower()
+               for p in picks if isinstance(p, dict))
+    )
+    return (1 if is_deep else 0, str(run.get("started_at") or ""))
+
+
 def tick() -> int:
     """Fire due plans, then advance every running batch one step. Safe to call from any process, any time."""
     try:
@@ -730,7 +744,7 @@ def tick() -> int:
             from web.services import theme_workbench
             theme_workbench.enqueue_recommendations()
             reopen_approved()
-            runs = sorted(ap.list_runs(limit=None, status="RUNNING"), key=lambda r: r["started_at"])  # oldest first: see below
+            runs = sorted(ap.list_runs(limit=None, status="RUNNING"), key=_run_dispatch_order)
             if runs:  # a batch in flight counts as use of the console: the launcher's idle watchdog must not close it
                 from core import activity
 

@@ -256,6 +256,8 @@ def execute_job(runtime: Runtime, job_name: str, cancel: threading.Event, *, con
     last = state.StateManager.get(canonical) or {}
     if job.get('source_collection') and last.get('last_status') == 'skipped':
         return 'skipped', '素材积累已关闭，未调用模型或生产视频', None
+    if job.get('research_mode') in ('news_scan_v1', 'deep_research_v1') and last.get('last_status') == 'skipped':
+        return 'skipped', last.get('last_error') or '本期无新增或审稿终止，已跳过出片', None
     return 'failed', ('任务超过运行时限' if cancel.is_set() else last.get('last_error') or '任务未生成报告，可能已有同名任务运行'), None
 
 

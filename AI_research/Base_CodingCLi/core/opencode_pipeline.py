@@ -187,7 +187,7 @@ def enabled(job: dict, config: dict | None = None) -> bool:
     if job.get("opencode_gather") is False:
         return False
     mode = str(job.get("research_mode") or "").strip().lower()
-    if mode in {"legacy", "default", "off", "false", SINGLE_MODE_NAME}:
+    if mode in {"legacy", "default", "off", "false", SINGLE_MODE_NAME, "news_scan_v1", "deep_research_v1"}:
         return False
     if mode == MODE_NAME:
         return True

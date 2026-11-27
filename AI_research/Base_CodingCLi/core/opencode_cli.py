@@ -43,6 +43,9 @@ _GATHER_DEFAULTS = {
     "pipeline_mode": "",
     "discovery_timeout_seconds": 240,
     "per_topic_timeout_seconds": 300,
+    "v2_scan_timeout_seconds": 900,
+    "v2_deep_timeout_seconds": 1200,
+    "v2_review_timeout_seconds": 900,
     "max_concurrency": 6,
     "soft_filter_llm": True,
 }

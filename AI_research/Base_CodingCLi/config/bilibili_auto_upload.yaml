@@ -1,2 +1,4 @@
 excluded_jobs:
   - chains/ai_science_updates
+  - v2_gray/ai_news_digest_v2
+  - v2_gray/ai_deep_research_v2

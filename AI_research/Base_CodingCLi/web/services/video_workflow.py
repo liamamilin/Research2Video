@@ -401,7 +401,13 @@ def _write(script_id: str, *, report: str, report_path: str, citation_check, col
     joint_input = (planned is not None or scoped_material or is_episode
                    or research_dossier.enabled(script) or is_theme_single or is_opencode_report)
     dossier_report, dossier_selection = report, "item" if topic.get("from_item") else "report"
-    guarded = not is_episode and not is_theme_single and bool(script["topic"].get("matrix_dedup")) and not content_guard.protected(script_id)
+    guarded = (
+        column.writer != "decoupled_v1"
+        and not is_episode
+        and not is_theme_single
+        and bool(script["topic"].get("matrix_dedup"))
+        and not content_guard.protected(script_id)
+    )
     config, review_config = _llm_configs(llm_config, column)
     dedup_meta, filtered_material, comparison_material = {}, "", ""
     if guarded:
@@ -480,6 +486,47 @@ def _write(script_id: str, *, report: str, report_path: str, citation_check, col
             return _duplicate_script(script_id, content_guard.DuplicateContent(peers, reason), failed_status)
         except content_guard.DuplicateContent as exc:
             return _duplicate_script(script_id, exc, failed_status)
+    if column.writer == "decoupled_v1":
+        try:
+            store.update_script(script_id, stage="写稿")
+            from core.video import decoupled_writer
+            written = decoupled_writer.write(
+                report=report,
+                column=column,
+                topic=topic,
+                llm_config=config,
+                config_dir=settings.paths.config_dir,
+                column_style=column.script_style,
+            )
+            written.meta["programme_direction"] = programme_direction
+            written.meta["input_kind"] = "report"
+        except writer.ScriptError as exc:
+            store.update_script(script_id, status=failed_status, stage=None, error=f"写稿失败：{exc}")
+            return failed_status
+        except Exception as exc:  # noqa: BLE001
+            store.update_script(script_id, status=failed_status, stage=None, error=f"写稿失败：{exc}")
+            return failed_status
+        meta = {
+            **written.meta,
+            "report_path": report_path,
+            "written_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "cell": video_columns.provenance(settings.paths.config_dir, column.key),
+        }
+        if report_images:
+            meta["user_materials"] = report_images
+        checks = {**adapt_review.unrequested(), **(written.meta.get("checks") or {})}
+        store.add_version(
+            script_id,
+            title=written.title,
+            sections=written.sections,
+            length_check=written.length_check,
+            edit_type="GENERATED",
+            meta={**meta, "checks": checks},
+            created_by=started_by,
+            story_claim="",
+        )
+        store.update_script(script_id, status="DRAFT", error=None, stage=None)
+        return "DRAFT"
     if column.writer == "adapt" and not is_episode:
         if guarded and filtered_material:
             report, citation_check = filtered_material, None

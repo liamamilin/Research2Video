@@ -60,7 +60,7 @@ RECIPES_DIR = "video_recipes"
 STATUSES = ("enabled", "experimental", "blocked")
 #: the tags that place a recipe in the topic page's grid (type x audience); none of them changes what runs
 DIMENSIONS = ("domain", "audience", "type", "format")
-PIPELINES = {"single": "legacy", "adapt": "adapt"}
+PIPELINES = {"single": "legacy", "adapt": "adapt", "decoupled_v1": "decoupled_v1"}
 OUTPUT_TARGETS = ("autovideo",)
 KEY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 

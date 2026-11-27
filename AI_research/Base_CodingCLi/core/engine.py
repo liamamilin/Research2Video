@@ -200,16 +200,21 @@ class ResearchEngine:
                 fetch_only = job.get("search") is False  # Initial research reads declared sources; optional enrichment runs later.
                 fetched = None
                 source_block = ""
-                from . import knowledge_job, opencode_gather, opencode_cli, opencode_pipeline
+                from . import knowledge_job, opencode_gather, opencode_cli, opencode_pipeline, research_v2
 
                 gather_cfg = opencode_cli.gather_settings(self.config_dir)
-                use_topic_pipeline = opencode_pipeline.enabled(job, gather_cfg)
+                use_research_v2 = (
+                    research_v2.enabled(job, gather_cfg)
+                    and opencode_cli.available({**gather_cfg, "enabled": True})
+                )
+                use_topic_pipeline = (not use_research_v2) and opencode_pipeline.enabled(job, gather_cfg)
                 use_single_topic_pipeline = (
-                    not use_topic_pipeline
+                    not use_research_v2
+                    and not use_topic_pipeline
                     and opencode_pipeline.single_topic_enabled(job, gather_cfg)
                     and opencode_cli.available({**gather_cfg, "enabled": True})
                 )
-                use_any_opencode_pipeline = use_topic_pipeline or use_single_topic_pipeline
+                use_any_opencode_pipeline = use_research_v2 or use_topic_pipeline or use_single_topic_pipeline
 
                 def _load_sources(*, skip_teaser_details: bool = False):
                     """Always ``(source_block, fetched_or_None)``."""
@@ -232,9 +237,9 @@ class ResearchEngine:
 
                 self._opencode_gather_receipt = {}
                 self._source_fallback_error = ""
-                if use_single_topic_pipeline:
-                    # Single-topic theme research must stay strictly focused on the chosen theme;
-                    # do not pre-fetch broad column RSS/leaderboard feeds that pollute seed URLs or report_material.
+                if use_single_topic_pipeline or use_research_v2:
+                    # Single-topic theme research and v2 OpenCode workflows do live primary research;
+                    # do not pre-fetch legacy column RSS/leaderboard feeds that pollute seed URLs or report_material.
                     source_block, fetched = "", None
                 elif use_topic_pipeline:
                     # Four-stage OpenCode pipeline: fetch lightweight source index first,
@@ -337,7 +342,14 @@ class ResearchEngine:
                 pipeline_material = ""
                 pipeline_receipt = {}
                 if use_any_opencode_pipeline:
-                    if use_single_topic_pipeline:
+                    if use_research_v2:
+                        v2_mode = research_v2.mode_of(job)
+                        logger.info("Job '%s' using research_v2 pipeline (%s)", job_name, v2_mode)
+                        print(f"  [{job_name}] Running research_v2 ({v2_mode})...")
+                        raw_content, pipeline_material, pipeline_receipt = research_v2.run(
+                            self, job, gather_cfg, output_path=output_path
+                        )
+                    elif use_single_topic_pipeline:
                         logger.info("Job '%s' using single-topic OpenCode pipeline (%s)", job_name, opencode_pipeline.SINGLE_MODE_NAME)
                         print(f"  [{job_name}] Running single-topic OpenCode deep research...")
                         raw_content, pipeline_material, pipeline_receipt = opencode_pipeline.run_single_topic(
@@ -467,6 +479,18 @@ class ResearchEngine:
 
                 self._progress({"type": "phase", "phase": "saving_output"})
                 print(f"  [{job_name}] Saving output...")
+
+                if use_research_v2 and (pipeline_receipt or {}).get("status") in {"no_material_updates", "dropped"}:
+                    skip_status = str(pipeline_receipt.get("status"))
+                    skip_msg = ("本窗口无足够分量的新增资讯，已跳过出稿" if skip_status == "no_material_updates"
+                                else f"独立审稿判定 DROP，未落盘报告：{pipeline_receipt.get('review_summary') or ''}")
+                    elapsed = round(time.time() - start_time, 1)
+                    logger.info("Job '%s' skipped by research_v2 (%s)", job_name, skip_status)
+                    print(f"  [{job_name}] SKIPPED ({skip_status})")
+                    self._progress({"type": "status", "status": "skipped", "duration_seconds": elapsed})
+                    StateManager.update(job_name, "skipped", error=skip_msg, usage=usage,
+                                        user=self.user, duration_seconds=elapsed)
+                    return None
 
                 if not audience_direct and (not raw_content or not raw_content.strip()):
                     logger.error("No output content for job '%s'", job_name)

@@ -1,0 +1,14 @@
+# 矩阵（v2 双轨灰度）：隔离承载新一代「资讯合集 + 深度研究」灰度 Job，不干扰任何现网旧矩阵。
+name: v2 内容引擎灰度
+domain: AI 与科技商业
+keywords: []
+jobs:
+- v2_gray/ai_news_digest_v2
+- v2_gray/ai_deep_research_v2
+render:
+  video_speed: 1.25
+content:
+  name: v2 内容引擎灰度
+  role: gray
+  audience: 关心 AI 与科技商业真实变化、希望看清主线与一手账本的中文观众
+  status: configured
