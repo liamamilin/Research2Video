@@ -299,9 +299,16 @@ def enqueue_recommendations() -> int:
 
 def tick() -> None:
     """Advance opt-in themes after writing; existing render records provide idempotency and recovery."""
-    from web.services import video_executor
+    from web.services import video_autopilot, video_executor, video_storage
+    if video_storage.migration_pending():
+        return
     with video_store.connect() as db:
         managed = {r[0] for r in db.execute("SELECT script_id FROM autopilot_items WHERE script_id IS NOT NULL")}
+        placeholders = ",".join("?" for _ in video_store.ACTIVE_RENDER_STATUSES)
+        active_renders = db.execute(
+            f"SELECT COUNT(*) FROM renders WHERE status IN ({placeholders})",
+            tuple(video_store.ACTIVE_RENDER_STATUSES),
+        ).fetchone()[0]
     for theme in storage().active():
         if theme["script_id"] in managed:
             script = video_store.get_script(theme["script_id"])
@@ -326,9 +333,12 @@ def tick() -> None:
                     elif all(row["status"] in {"FAILED", "CANCELLED"} for row in renders):
                         storage().mark(theme["id"], "attention")
                     continue
+                if active_renders >= video_autopilot.MAX_RENDERS:
+                    continue
                 if script["status"] == "DRAFT":
                     video_executor.approve(script["id"], script["current_version"], "theme-workbench")
                 video_executor.render(script["id"], "theme-workbench")
+                active_renders += 1
         except TimeoutError:
             continue
         except Exception as exc:

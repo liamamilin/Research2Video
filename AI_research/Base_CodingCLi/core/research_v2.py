@@ -260,7 +260,11 @@ def split_news_scan_output(raw_md: str) -> dict[str, Any]:
     sec3 = _section_slice(raw_md, r"^#{1,2}\s*三[、.\s].*", (r"^#{1,2}\s*四[、.\s]", r"^#{1,2}\s*五[、.\s]"))
     sec4 = _section_slice(raw_md, r"^#{1,2}\s*四[、.\s].*", (r"^#{1,2}\s*五[、.\s]",))
 
-    quiet = NO_MATERIAL_MARKER in (sec2 or raw_md)
+    body = sec2 or raw_md
+    has_cards = bool(re.search(r"^###\s+\S", body, flags=re.M))
+    quiet = bool(re.search(rf"^\s*{re.escape(NO_MATERIAL_MARKER)}\s*$", body, flags=re.M)) or (
+        NO_MATERIAL_MARKER in body and not has_cards
+    )
     candidates = parse_deep_candidates(sec4)
 
     parts = [p for p in (sec1, sec2) if p]
@@ -324,9 +328,16 @@ def _topic_of(job: dict) -> str:
     return str(job.get("_file") or "科技与商业动态")
 
 
-def _candidates_pointer(workspace_dir: str, job_key: str) -> Path:
+def _candidates_pointer(state_root: str, job_key: str) -> Path:
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", job_key.strip("/"))
-    return Path(workspace_dir) / "state" / "research_v2" / f"{slug}_latest_candidates.json"
+    base = Path(state_root)
+    if base.name == "state":
+        return base / "research_v2" / f"{slug}_latest_candidates.json"
+    return base / "state" / "research_v2" / f"{slug}_latest_candidates.json"
+
+
+def _engine_state_root(engine: Any) -> str:
+    return str(getattr(engine, "state_dir", None) or Path(getattr(engine, "workspace_dir", ".")) / "state")
 
 
 def _save_receipt(path: Path, payload: dict) -> str:
@@ -349,10 +360,11 @@ def _read_reported_events(engine: Any, job_key: str) -> str:
 
 
 def _load_upstream_briefs(
-    workspace_dir: str,
+    state_root: str,
     upstream_job: str,
     *,
     today: str | None = None,
+    mark_consumed: bool = True,
 ) -> tuple[bool, list[dict[str, str]]]:
     """Load ALL unconsumed deep-research candidates from today's upstream scan.
 
@@ -362,34 +374,68 @@ def _load_upstream_briefs(
     - When today's upstream scan already ran with zero new candidates (or all were
       already consumed), returns ``(True, [])`` so the deep-research job respects
       today's scan instead of running a redundant self-scan.
+    - By default does NOT mark titles consumed yet; callers commit consumption via
+      :func:`_mark_upstream_consumed` only after each topic finishes so crashes/cancellations
+      do not permanently lose today's candidates.
     """
-    ptr = _candidates_pointer(workspace_dir, upstream_job)
+    from core.fileio import file_lock
+
+    ptr = _candidates_pointer(state_root, upstream_job)
     if not ptr.is_file():
         return False, []
-    try:
-        data = json.loads(ptr.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False, []
-    if today and str(data.get("date") or "") != today:
-        return False, []
-    consumed = {str(t).strip() for t in (data.get("consumed_titles") or []) if str(t).strip()}
-    cands = data.get("candidates") or []
-    picked: list[dict[str, str]] = []
-    new_titles: list[str] = []
-    for cand in cands:
-        if not isinstance(cand, dict) or not str(cand.get("brief") or "").strip():
-            continue
-        title = str(cand.get("title") or "").strip()
-        if title and title in consumed:
-            continue
-        picked.append(cand)
-        if title:
-            consumed.add(title)
-            new_titles.append(title)
-    if new_titles:
-        updated_consumed = [*list(data.get("consumed_titles") or []), *new_titles][-60:]
-        _save_receipt(ptr, {**data, "consumed_titles": updated_consumed})
+    with file_lock(str(ptr)):
+        if not ptr.is_file():
+            return False, []
+        try:
+            data = json.loads(ptr.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False, []
+        if today and str(data.get("date") or "") != today:
+            return False, []
+        consumed = {str(t).strip() for t in (data.get("consumed_titles") or []) if str(t).strip()}
+        cands = data.get("candidates") or []
+        picked: list[dict[str, str]] = []
+        new_titles: list[str] = []
+        for cand in cands:
+            if not isinstance(cand, dict) or not str(cand.get("brief") or "").strip():
+                continue
+            title = str(cand.get("title") or "").strip()
+            if title and title in consumed:
+                continue
+            picked.append(cand)
+            if title:
+                consumed.add(title)
+                new_titles.append(title)
+        if mark_consumed and new_titles:
+            updated_consumed = [*list(data.get("consumed_titles") or []), *new_titles][-60:]
+            _save_receipt(ptr, {**data, "consumed_titles": updated_consumed})
     return True, picked
+
+
+def _mark_upstream_consumed(state_root: str, upstream_job: str, titles: list[str], *, today: str | None = None) -> None:
+    """Atomically append completed/dropped topic titles to the upstream candidates pointer."""
+    from core.fileio import file_lock
+
+    clean = [str(t).strip() for t in titles if str(t).strip()]
+    if not clean:
+        return
+    ptr = _candidates_pointer(state_root, upstream_job)
+    if not ptr.is_file():
+        return
+    with file_lock(str(ptr)):
+        if not ptr.is_file():
+            return
+        try:
+            data = json.loads(ptr.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if today and str(data.get("date") or "") != today:
+            return
+        existing = list(data.get("consumed_titles") or [])
+        seen = {str(t).strip() for t in existing if str(t).strip()}
+        added = [t for t in clean if t not in seen]
+        if added:
+            _save_receipt(ptr, {**data, "consumed_titles": [*existing, *added][-60:]})
 
 
 # ---------------------------------------------------------------------------
@@ -469,20 +515,23 @@ def _run_news_scan(
 
     # Always refresh the latest deep-research candidates pointer so quiet/empty scans
     # clear stale candidates from earlier days while preserving consumed-title history.
-    ptr = _candidates_pointer(getattr(engine, "workspace_dir", "."), job_key)
-    prev_consumed: list[str] = []
-    if ptr.is_file():
-        try:
-            prev_consumed = list((json.loads(ptr.read_text(encoding="utf-8")) or {}).get("consumed_titles") or [])[-30:]
-        except (OSError, json.JSONDecodeError):
-            prev_consumed = []
-    _save_receipt(ptr, {
-        "job": job_key,
-        "date": today,
-        "source_receipt": saved_receipt,
-        "candidates": [] if parsed["quiet"] else parsed["deep_candidates"],
-        "consumed_titles": prev_consumed,
-    })
+    from core.fileio import file_lock
+
+    ptr = _candidates_pointer(_engine_state_root(engine), job_key)
+    with file_lock(str(ptr)):
+        prev_consumed: list[str] = []
+        if ptr.is_file():
+            try:
+                prev_consumed = list((json.loads(ptr.read_text(encoding="utf-8")) or {}).get("consumed_titles") or [])[-30:]
+            except (OSError, json.JSONDecodeError):
+                prev_consumed = []
+        _save_receipt(ptr, {
+            "job": job_key,
+            "date": today,
+            "source_receipt": saved_receipt,
+            "candidates": [] if parsed["quiet"] else parsed["deep_candidates"],
+            "consumed_titles": prev_consumed,
+        })
 
     clean_report = "" if parsed["quiet"] else parsed["clean_report"]
     urls = sorted(extract_urls(clean_report)) if clean_report else []
@@ -597,18 +646,21 @@ def _run_deep_research(
     briefs: list[dict[str, str]] = []
     brief_source = ""
     explicit_brief = str(job.get("topic_brief") or "").strip()
+    upstream_job = str(job.get("upstream_scan_job") or "").strip()
+    state_root = _engine_state_root(engine)
     if explicit_brief:
         briefs = [{"title": str(job.get("name") or "指定选题"), "brief": explicit_brief}]
         brief_source = "job_topic_brief"
-    elif job.get("upstream_scan_job"):
+    elif upstream_job:
         ran_today, picked = _load_upstream_briefs(
-            getattr(engine, "workspace_dir", "."),
-            str(job["upstream_scan_job"]),
+            state_root,
+            upstream_job,
             today=today,
+            mark_consumed=False,
         )
         if ran_today:
             briefs = picked
-            brief_source = f"upstream:{job['upstream_scan_job']}"
+            brief_source = f"upstream:{upstream_job}"
             if not briefs:
                 receipt_path = Path(output_path).with_suffix(".research-receipt.json")
                 saved = _save_receipt(receipt_path, {
@@ -697,6 +749,16 @@ def _run_deep_research(
     for tr in topic_results:
         _merge_usage(usage, {"usage": tr.get("usage") or {}})
 
+    # Commit consumption ONLY for topics that actually completed (ok or deliberate DROP).
+    # Failed/crashed topics stay unconsumed so the next retry picks them up.
+    if upstream_job and brief_source.startswith("upstream:"):
+        settled_titles = [
+            tr["title"] for tr in topic_results
+            if tr.get("status") in ("ok", "dropped") and tr.get("title")
+        ]
+        if settled_titles:
+            _mark_upstream_consumed(state_root, upstream_job, settled_titles, today=today)
+
     passed = [tr for tr in topic_results if tr["status"] == "ok" and tr.get("report")]
     all_urls = sorted({u for tr in passed for u in (tr.get("urls") or [])})
 
@@ -718,9 +780,9 @@ def _run_deep_research(
             for tr in passed[1:]
         ]
     else:
-        any_dropped = any(tr["status"] == "dropped" for tr in topic_results)
-        if not any_dropped and any(tr["status"] == "failed" for tr in topic_results):
-            raise RuntimeError("; ".join(tr["review_summary"] for tr in topic_results if tr["status"] == "failed"))
+        failed = [tr for tr in topic_results if tr["status"] == "failed"]
+        if failed:
+            raise RuntimeError("; ".join(tr["review_summary"] for tr in failed))
         status = "dropped"
         final_report = ""
         verdict = "DROP"

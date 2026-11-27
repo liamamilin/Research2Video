@@ -649,8 +649,8 @@ def archive_script(script_id: str, body: Optional[ArchiveIn] = None, user=Depend
     """Hide a script from the board and the lists (or bring it back). Nothing is deleted."""
     script = _script_or_404(script_id)
     flag = body.archived if body else True
-    if flag and script["status"] in ("RESEARCHING", "WRITING"):
-        raise HTTPException(409, detail=ApiError.make("busy", "文稿还在研究或写稿，完成后才能归档"))
+    if flag and (store.is_script_busy(script) or video_workflow.is_active(script_id)):
+        raise HTTPException(409, detail=ApiError.make("busy", "文稿还在研究、写稿或审计，完成后才能归档"))
     fields = {"archived": 1 if flag else 0}
     if not flag and script["topic"].get("content_archive"):
         topic = dict(script["topic"])
@@ -814,8 +814,8 @@ class ScriptEditIn(BaseModel):
 def edit_script(script_id: str, body: ScriptEditIn, user=Depends(require_editor)) -> dict:
     """Save an edit as a new version. An approved script goes back to DRAFT."""
     script = _script_or_404(script_id)
-    if script["status"] not in ("DRAFT", "APPROVED"):
-        raise HTTPException(409, detail=ApiError.make("not_editable", f"文稿当前是 {script['status']}，还不能编辑"))
+    if script["status"] not in ("DRAFT", "APPROVED") or store.is_script_busy(script) or video_workflow.is_active(script_id):
+        raise HTTPException(409, detail=ApiError.make("not_editable", f"文稿当前是 {script['status']} 或正在审计，暂不能编辑"))
     if body.base_version is not None and store.get_version(script_id, body.base_version) is None:
         raise _not_found("这个版本")
     version = video_workflow.save_edit(

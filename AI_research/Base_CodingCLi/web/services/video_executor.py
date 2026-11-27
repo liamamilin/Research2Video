@@ -324,7 +324,7 @@ def advance_auto(script: dict, retries: dict, *, can_start_script: bool, can_sta
         out["took"]["script"] = True
         return out
     if status == "DRAFT":
-        if script.get("stage"):  # audits running
+        if script.get("stage") or video_workflow.is_active(script["id"]):  # audits running
             return out
         verdict = judge(script, column)
         needs_audit = verdict["label"] != "generated" and (not verdict["audited"] or verdict["label"] == "verify")

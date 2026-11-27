@@ -246,7 +246,7 @@ def candidates(platform: str) -> list[dict]:
                             "FROM renders r JOIN scripts s ON s.id=r.script_id "
                             f"WHERE r.status='COMPLETED' AND {content_guard.PUBLISHABLE_SQL} AND NOT EXISTS "
                             "(SELECT 1 FROM publications p WHERE p.script_id=r.script_id AND p.version=r.version "
-                            "AND p.platform=? AND (p.account_uid=? OR p.account_uid='')) "
+                            "AND p.platform=? AND p.removed_at='' AND (p.account_uid=? OR p.account_uid='')) "
                             "ORDER BY r.completed_at DESC,r.created_at DESC,r.id DESC", (platform, owner)).fetchall()
     seen, values = set(), []
     has_video = video_render.file_checker('video.mp4')

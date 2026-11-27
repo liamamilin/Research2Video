@@ -78,15 +78,26 @@ def use_state_dir(state_dir: str) -> None:
     set_db_path(os.path.join(state_dir, "video.db"))
 
 
+def is_script_busy(script: Optional[dict]) -> bool:
+    """Canonical predicate: True when a script is actively researching, writing, or auditing."""
+    if not script:
+        return False
+    status = script.get("status")
+    return status in ACTIVE_SCRIPT_STATUSES or (status == "DRAFT" and bool(script.get("stage")))
+
+
 @contextmanager
 def connect(write: bool = False) -> Iterator[sqlite3.Connection]:
     global _write_seq
-    with sqlite_util.connect(db_path(), write=write) as conn:
-        conn.row_factory = sqlite3.Row
-        try:
+    try:
+        with sqlite_util.connect(db_path(), write=write) as conn:
+            conn.row_factory = sqlite3.Row
             yield conn
-        finally:
-            if write:
+    finally:
+        if write:
+            # Bump strictly AFTER commit/close under _cv_lock so concurrent readers
+            # never cache pre-commit WAL snapshot rows under the post-write revision.
+            with _cv_lock:
                 _write_seq += 1
 
 
@@ -422,6 +433,11 @@ def fail_interrupted(stale_after: float = STALE_AFTER_SECONDS) -> int:
     stale = time.time() - stale_after
     where = f" WHERE status IN {ACTIVE_SCRIPT_STATUSES} AND (heartbeat_at IS NULL OR heartbeat_at < ?)"
     with connect(write=True) as conn:
+        approved_restored = conn.execute(
+            "UPDATE scripts SET status = 'APPROVED', stage = NULL, error = ?, updated_at = ?"
+            + where + " AND current_version > 0 AND approved_version IS NOT NULL AND approved_version = current_version",
+            ("服务重启，重写/换风格被中断；原定稿版本仍保留。", _now(), stale),
+        ).rowcount
         restyled = conn.execute(
             "UPDATE scripts SET status = 'DRAFT', stage = NULL, error = ?, updated_at = ?"
             + where + " AND current_version > 0",
@@ -437,7 +453,7 @@ def fail_interrupted(stale_after: float = STALE_AFTER_SECONDS) -> int:
             " AND (heartbeat_at IS NULL OR heartbeat_at < ?)",
             ("服务重启，事实和风格审计被中断；审校结果只有规则检查。", _now(), stale),
         ).rowcount
-    return restyled + failed + audits + fail_interrupted_rechecks()
+    return approved_restored + restyled + failed + audits + fail_interrupted_rechecks()
 
 
 # --- Publications and rechecks ------------------------------------------------------
@@ -545,13 +561,13 @@ def distribution_draft(render: dict, platform: str, account_uid: str) -> dict | 
 def latest_render_by_script() -> dict[str, dict]:
     """Script id -> its newest render's status and when it was made (what the outputs page shows as 成片)."""
     with connect() as conn:
-        rows = conn.execute("SELECT script_id, status, created_at FROM renders ORDER BY created_at").fetchall()
+        rows = conn.execute("SELECT script_id, status, created_at FROM renders ORDER BY created_at, rowid").fetchall()
     return {r["script_id"]: {"status": r["status"], "created_at": r["created_at"]} for r in rows}
 
 
 def published_script_ids() -> set[str]:
     with connect() as conn:
-        return {r["script_id"] for r in conn.execute("SELECT DISTINCT script_id FROM publications")}
+        return {r["script_id"] for r in conn.execute("SELECT DISTINCT script_id FROM publications WHERE removed_at = ''")}
 
 
 def dismissed_topic_ids() -> set[str]:
@@ -560,7 +576,7 @@ def dismissed_topic_ids() -> set[str]:
 
 
 def set_dismissed(topic_id: str, dismissed: bool) -> None:
-    with connect() as conn:
+    with connect(write=True) as conn:
         if dismissed:
             conn.execute("INSERT OR REPLACE INTO dismissed_topics (topic_id, dismissed_at) VALUES (?, ?)",
                          (topic_id, time.strftime("%Y-%m-%dT%H:%M:%S%z")))
@@ -571,7 +587,9 @@ def set_dismissed(topic_id: str, dismissed: bool) -> None:
 def published_topic_ids() -> set[str]:
     """Topic ids whose script has been published."""
     with connect() as conn:
-        rows = conn.execute("SELECT topic FROM scripts WHERE id IN (SELECT script_id FROM publications)").fetchall()
+        rows = conn.execute(
+            "SELECT topic FROM scripts WHERE id IN (SELECT script_id FROM publications WHERE removed_at = '')"
+        ).fetchall()
     ids: set = set()
     for row in rows:
         topic = json.loads(row["topic"])
@@ -759,7 +777,7 @@ def current_versions(script_ids: list[str]) -> dict[str, dict]:
         if _cv_revision == rev:
             missing = [sid for sid in ids if sid not in _cv_rows]
             if not missing:
-                return {sid: _cv_rows[sid] for sid in ids if _cv_rows[sid] is not None}
+                return {sid: dict(_cv_rows[sid]) for sid in ids if _cv_rows[sid] is not None}
         else:
             _cv_revision = rev
             _cv_rows = {}
@@ -778,8 +796,8 @@ def current_versions(script_ids: list[str]) -> dict[str, dict]:
     with _cv_lock:
         if _cv_revision == rev:
             _cv_rows.update(fetched)
-            return {sid: _cv_rows[sid] for sid in ids if _cv_rows.get(sid) is not None}
-    return {sid: row for sid, row in fetched.items() if row is not None}
+            return {sid: dict(_cv_rows[sid]) for sid in ids if _cv_rows.get(sid) is not None}
+    return {sid: dict(row) for sid, row in fetched.items() if row is not None}
 
 
 def versions_of(pairs: list[tuple[str, int]]) -> dict[tuple[str, int], dict]:
@@ -843,7 +861,7 @@ def published_versions_by_script() -> dict[str, set[int | None]]:
     """Version-aware publication status so a new draft is not mistaken for an already published video."""
     out: dict[str, set[int | None]] = {}
     with connect() as conn:
-        for row in conn.execute("SELECT script_id, version FROM publications"):
+        for row in conn.execute("SELECT script_id, version FROM publications WHERE removed_at = ''"):
             out.setdefault(row["script_id"], set()).add(row["version"])
     return out
 

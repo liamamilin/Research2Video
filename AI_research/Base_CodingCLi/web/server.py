@@ -149,16 +149,16 @@ async def lifespan(app: FastAPI):
     from core.video import store as video_store
     from web.services import video_render
 
-    def recover_video_work() -> None:
+    def recover_video_work(*, warm_cache: bool = False) -> None:
         interrupted = video_store.fail_interrupted()
         if interrupted:
             logger.info("Settled %d interrupted video script(s)", interrupted)
-        if not os.environ.get("PYTEST_CURRENT_TEST"):
+        if warm_cache and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 from web.routes import video as video_routes
                 video_routes.home_board(user={"id": 0, "username": "system", "role": "admin"})
             except Exception:
-                pass
+                logger.debug("Initial home_board warmup skipped", exc_info=True)
         resumed = video_render.resume_active()
         if resumed:
             logger.info("Resumed %d in-flight video render(s)", resumed)
@@ -168,7 +168,7 @@ async def lifespan(app: FastAPI):
     threading.Thread(target=associate_chain_reports,name="chain-report-association",daemon=True).start()
     from web.services import distributions
     distributions.migrate_confirmed_accounts()
-    recover_video_work()
+    recover_video_work(warm_cache=True)
     from web.services import video_storage
     video_storage.resume()
 
@@ -196,13 +196,19 @@ async def lifespan(app: FastAPI):
         while not sweep_stop.wait(30):
             try:
                 from web.services import video_storage
-                if not video_storage.migration_pending():
-                    from web.services import chain_runner
-                    chain_runner.tick()
-                    video_autopilot.tick()
-                    chain_runner.tick()
-            except Exception:  # noqa: BLE001 - one bad tick must not stop the loop
-                logger.exception("video autopilot tick failed")
+                if video_storage.migration_pending():
+                    continue
+            except Exception:  # noqa: BLE001
+                logger.exception("video storage migration check failed")
+                continue
+            from web.services import chain_runner
+            for label, fn in (("chain_runner", chain_runner.tick),
+                              ("video_autopilot", video_autopilot.tick),
+                              ("chain_runner", chain_runner.tick)):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001 - one bad tick must not stop sibling loops
+                    logger.exception("%s tick failed", label)
 
     from core.video import archive as video_archive, cleanup as video_cleanup
 
@@ -239,14 +245,21 @@ async def lifespan(app: FastAPI):
     if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):  # tests set this so no stray thread ticks against their data
         threading.Thread(target=autopilot_loop, name="video-autopilot", daemon=True).start()
 
+    def _exc_brief(exc: Exception) -> str:
+        tb = exc.__traceback__
+        while tb and tb.tb_next:
+            tb = tb.tb_next
+        where = f" at {os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}" if tb else ""
+        return f"{type(exc).__name__}{where}"
+
     def platform_loop() -> None:
         from web.services import platform_manager
 
         while not sweep_stop.wait(15):
             try:
                 platform_manager.tick()
-            except Exception:  # don't expose provider responses or credential-bearing exceptions in logs
-                logger.warning("platform worker pass failed; will check again next pass")
+            except Exception as exc:  # don't expose provider responses or credential-bearing messages in logs
+                logger.warning("platform worker pass failed (%s); will check again next pass", _exc_brief(exc))
 
     if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):
         threading.Thread(target=platform_loop, name="platform-worker", daemon=True).start()
@@ -268,8 +281,8 @@ async def lifespan(app: FastAPI):
         while not sweep_stop.wait(5):
             try:
                 douyin.tick()
-            except Exception:
-                logger.warning("douyin worker pass failed; will check again next pass")
+            except Exception as exc:
+                logger.warning("douyin worker pass failed (%s); will check again next pass", _exc_brief(exc))
 
     if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):
         threading.Thread(target=douyin_loop, name="douyin-worker", daemon=True).start()
@@ -297,8 +310,8 @@ async def lifespan(app: FastAPI):
         while not sweep_stop.wait(5):
             try:
                 social_publishing.tick(platform)
-            except Exception:
-                logger.warning("social publisher pass failed for %s; will retry next pass", platform)
+            except Exception as exc:
+                logger.warning("social publisher pass failed for %s (%s); will retry next pass", platform, _exc_brief(exc))
 
     if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):
         from core.social.registry import active_platforms
@@ -311,8 +324,8 @@ async def lifespan(app: FastAPI):
         while not sweep_stop.wait(15):
             try:
                 platform_analytics.manual_tick()
-            except Exception:
-                logger.warning("video analytics manual pass failed; will check again next pass")
+            except Exception as exc:
+                logger.warning("video analytics manual pass failed (%s); will check again next pass", _exc_brief(exc))
 
     if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):
         threading.Thread(target=analytics_manual_loop, name="analytics-manual", daemon=True).start()
@@ -342,6 +355,7 @@ async def lifespan(app: FastAPI):
     app.state.instance_id = uuid.uuid4().hex
     yield
     sweep_stop.set()
+    video_render.request_shutdown()
     for anchor in database_anchors:
         anchor.close()
     # Shutdown: cancel all running tasks
@@ -366,18 +380,21 @@ def create_app() -> FastAPI:
         busy user long after they closed the tab.
         """
         if not getattr(app.state, 'runtime_published', False) and getattr(app.state, 'instance_id', None):
-            try:
-                pending = Path(settings.paths.state_dir) / f'app_runtime-{os.getpid()}.json'
-                runtime = json.loads(pending.read_text())
-                if runtime.get('pid') == os.getpid():
-                    from web.services.yaml_io import atomic_write
-                    runtime['instance_id'] = app.state.instance_id
-                    atomic_write(str(Path(settings.paths.state_dir) / 'app_runtime.json'), json.dumps(runtime))
-                    atomic_write(runtime['pid_file'], str(os.getpid()))
-                    app.state.runtime_published = True
-                    pending.unlink(missing_ok=True)  # its contents live in app_runtime.json now
-            except (OSError, ValueError, KeyError):
-                pass
+            pending = Path(settings.paths.state_dir) / f'app_runtime-{os.getpid()}.json'
+            if not pending.is_file():
+                app.state.runtime_published = True
+            else:
+                try:
+                    runtime = json.loads(pending.read_text())
+                    if runtime.get('pid') == os.getpid():
+                        from web.services.yaml_io import atomic_write
+                        runtime['instance_id'] = app.state.instance_id
+                        atomic_write(str(Path(settings.paths.state_dir) / 'app_runtime.json'), json.dumps(runtime))
+                        atomic_write(runtime['pid_file'], str(os.getpid()))
+                        app.state.runtime_published = True
+                        pending.unlink(missing_ok=True)  # its contents live in app_runtime.json now
+                except (OSError, ValueError, KeyError):
+                    pass
         response = await call_next(request)
         try:
             path = request.url.path

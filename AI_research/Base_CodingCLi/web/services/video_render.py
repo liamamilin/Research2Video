@@ -49,10 +49,19 @@ DEFAULT_POLL_SECONDS = 5.0
 MAX_BACKOFF_SECONDS = 60.0
 DOWNLOAD_ATTEMPTS = 3
 RECONCILE_ATTEMPTS = 5
+RECONCILE_UNREACHABLE_CAP = 12
 RECONCILE_SLACK = timedelta(minutes=2)
+DEFAULT_POLL_MAX_UNREACHABLE_SECONDS = 3600.0
+DEFAULT_POLL_MAX_SECONDS = 6 * 3600.0
 
 _running: set[str] = set()
 _running_lock = threading.Lock()
+_shutdown_event = threading.Event()
+
+
+def request_shutdown() -> None:
+    """Signal active render pollers to yield promptly during process shutdown."""
+    _shutdown_event.set()
 
 
 class RenderError(RuntimeError):
@@ -587,7 +596,11 @@ DRAW_THINGS_WAIT_SECONDS = 6 * 3600
 
 
 def _sleep(seconds: float) -> None:
-    time.sleep(seconds)
+    if seconds <= 0:
+        return
+    if _shutdown_event.is_set():
+        return
+    _shutdown_event.wait(seconds)
 
 
 def _submit(render: dict, client: AutoVideoClient) -> Optional[str]:
@@ -601,14 +614,14 @@ def _submit(render: dict, client: AutoVideoClient) -> Optional[str]:
     if offline:
         _fail(render["id"], "DISK_OFFLINE", f"外接盘没有挂载：{'、'.join(offline)}。接上后再重试，这次没有出片")
         return None
-    started = datetime.now(timezone.utc)
-    store.update_render(render["id"], submit_started_at=started.isoformat())
     from web.services.video_visuals import submission
     payload = submission(render)
     if payload.get("input_mode") != "narration":
         payload["source_text"] = render["source_text"]
     waited = 0.0
     while True:
+        started = datetime.now(timezone.utc)
+        store.update_render(render["id"], submit_started_at=started.isoformat())
         try:
             created = client.create_job(payload)
             break
@@ -623,14 +636,17 @@ def _submit(render: dict, client: AutoVideoClient) -> Optional[str]:
             return _reconcile({**render, "submit_started_at": started.isoformat()}, client)
         except AutoVideoError as exc:
             # Illustrated videos need the local Draw Things app, which is opened by hand. AutoVideo refused before
-            # creating anything, so waiting and asking again cannot duplicate a job.
+            # creating anything, so clear submit_started_at while waiting so a restart retries _submit cleanly.
             if exc.code == "DRAW_THINGS_NOT_READY" and waited < DRAW_THINGS_WAIT_SECONDS:
                 if not waited:
                     logger.info("render %s: waiting for Draw Things (%s)", render["id"], exc.message)
-                store.update_render(render["id"], active_stage=WAITING_DRAW_THINGS)
+                store.update_render(render["id"], submit_started_at=None, active_stage=WAITING_DRAW_THINGS)
                 _sleep(DRAW_THINGS_RETRY_SECONDS)
+                if _shutdown_event.is_set():
+                    return None
                 waited += DRAW_THINGS_RETRY_SECONDS
                 continue
+            store.update_render(render["id"], submit_started_at=None)
             if exc.code == "DRAW_THINGS_NOT_READY":
                 _fail(render["id"], exc.code, f"等了 {int(waited // 3600)} 小时 Draw Things 仍未打开：{exc.message}"
                       "。打开 Draw Things 并开启 HTTP API 后重新出片。")
@@ -650,11 +666,24 @@ def _reconcile(render: dict, client: AutoVideoClient) -> Optional[str]:
     owned = store.owned_autovideo_job_ids()
     delay = poll_seconds()
     key = render["request"].get("idempotency_key")
-    for attempt in range(RECONCILE_ATTEMPTS):
+    answered_attempts = 0
+    unreachable_attempts = 0
+    while answered_attempts < RECONCILE_ATTEMPTS and unreachable_attempts < RECONCILE_UNREACHABLE_CAP:
+        if _shutdown_event.is_set():
+            return None
         try:
             items = client.find_jobs(render["title"] or "", idempotency_key=key)
-        except (AutoVideoUnreachable, AutoVideoError) as exc:
+            answered_attempts += 1
+        except AutoVideoUnreachable as exc:
+            logger.warning("render %s: reconcile lookup unreachable (%s)", render["id"], exc)
+            unreachable_attempts += 1
+            if unreachable_attempts < RECONCILE_UNREACHABLE_CAP:
+                delay = _backoff(delay)
+                _sleep(delay)
+            continue
+        except AutoVideoError as exc:
             logger.warning("render %s: reconcile lookup failed (%s)", render["id"], exc)
+            answered_attempts += 1
             items = []
         matches = [
             item for item in items
@@ -670,9 +699,9 @@ def _reconcile(render: dict, client: AutoVideoClient) -> Optional[str]:
             return job_id
         if len(matches) > 1:
             break
-        if attempt + 1 < RECONCILE_ATTEMPTS:
+        if answered_attempts < RECONCILE_ATTEMPTS:
             delay = _backoff(delay)
-            time.sleep(delay)
+            _sleep(delay)
     _fail(render["id"], "SUBMIT_UNCONFIRMED",
           "无法唯一确认这次提交对应的 AutoVideo 任务，请先在作品库核对后再重试。")
     return None
@@ -682,10 +711,16 @@ def _poll(render_id: str, job_id: str, client: AutoVideoClient) -> str:
     timer = time.monotonic()
     polls = 0
     failures = 0
+    unreachable_since: Optional[float] = None
     interval = poll_seconds()
     delay = interval
     last: Optional[dict] = None
+    cfg = _video_config()
+    max_unreachable = float(cfg.get("poll_max_unreachable_seconds", DEFAULT_POLL_MAX_UNREACHABLE_SECONDS))
+    max_poll = float(cfg.get("poll_max_seconds", DEFAULT_POLL_MAX_SECONDS))
     while True:
+        if _shutdown_event.is_set():
+            return "RUNNING"
         polls += 1
         try:
             job = client.get_job(job_id)
@@ -697,11 +732,18 @@ def _poll(render_id: str, job_id: str, client: AutoVideoClient) -> str:
             job, note = None, f"暂时连不上 AutoVideo，稍后自动重试：{exc}"
         if job is None:
             failures += 1
+            now_mono = time.monotonic()
+            if unreachable_since is None:
+                unreachable_since = now_mono
+            if max_unreachable > 0 and (now_mono - unreachable_since) >= max_unreachable:
+                return _fail(render_id, "AUTOVIDEO_UNREACHABLE",
+                             f"连续 {int((now_mono - unreachable_since) // 60)} 分钟无法读取 AutoVideo 任务状态：{note}")
             store.update_render(render_id, error_message=note)
             last = None
             delay = _backoff(delay)
-            time.sleep(delay)
+            _sleep(delay)
             continue
+        unreachable_since = None
         delay = interval
         status = str(job.get("status") or "")
         mirror = {
@@ -720,11 +762,14 @@ def _poll(render_id: str, job_id: str, client: AutoVideoClient) -> str:
         if status in ("FAILED", "CANCELLED"):
             store.update_render(render_id, status=status, completed_at=_now(), **mirror)
             return status
+        if max_poll > 0 and (time.monotonic() - timer) >= max_poll:
+            return _fail(render_id, "RENDER_POLL_TIMEOUT",
+                         f"等待 AutoVideo 任务 {job_id} 超过 {int(max_poll // 3600)} 小时仍未结束")
         current = {"status": _active(status), **mirror}
         if current != last:
             store.update_render(render_id, **current)
             last = current
-        time.sleep(interval)
+        _sleep(interval)
 
 
 def _download(render_id: str, job_id: str, client: AutoVideoClient) -> str:

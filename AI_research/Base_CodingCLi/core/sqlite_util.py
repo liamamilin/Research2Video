@@ -102,6 +102,18 @@ def connect(
         conn.close()
 
 
+@contextmanager
+def connect_readonly(path: str, *, timeout: float = 2.0) -> Iterator[sqlite3.Connection]:
+    """Read-only SQLite connection that always closes its file descriptor on exit."""
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        yield conn
+    finally:
+        conn.close()
+
+
 def is_wal(path: str) -> Optional[bool]:
     """Whether ``path`` is currently in WAL mode; None if it cannot be read."""
     try:

@@ -35,8 +35,8 @@ META_FILE = os.path.join(META_DIR, "report_meta.jsonl")
 
 _ROUND_DATE_RE = re.compile(r"practical_ai_intelligence/(\d{4}-\d{2}-\d{2})/")
 
-_write_lock = threading.Lock()
-_cache: dict = {"mtime": 0.0, "map": {}}
+_cache_lock = threading.Lock()
+_cache: dict = {"sig": None, "map": {}}
 
 
 def normalize_rel(path: str) -> str:
@@ -76,25 +76,26 @@ def append_record(
         record["round_date"] = match.group(1)
 
     try:
-        with _write_lock:
-            os.makedirs(META_DIR, exist_ok=True)
-            with open(META_FILE, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except OSError as exc:
-        logger.debug("report_meta append failed: %s", exc)
+        from core.fileio import append_line
+        append_line(META_FILE, json.dumps(record, ensure_ascii=False) + "\n")
+    except (OSError, TimeoutError) as exc:
+        logger.warning("report_meta append failed for %s: %s", META_FILE, exc)
 
 
 def load_all() -> dict:
-    """Return ``{rel_path: record}`` (last record wins), cached by mtime."""
+    """Return ``{rel_path: record}`` (last record wins), cached by file stat signature."""
     try:
-        mtime = os.path.getmtime(META_FILE)
+        st = os.stat(META_FILE)
+        sig = (META_FILE, st.st_mtime_ns, st.st_size, st.st_ino)
     except OSError:
-        _cache["mtime"] = 0.0
-        _cache["map"] = {}
+        with _cache_lock:
+            _cache["sig"] = None
+            _cache["map"] = {}
         return {}
 
-    if mtime == _cache["mtime"] and _cache["map"]:
-        return _cache["map"]
+    with _cache_lock:
+        if sig == _cache["sig"] and _cache["map"]:
+            return dict(_cache["map"])
 
     records: dict = {}
     try:
@@ -114,9 +115,10 @@ def load_all() -> dict:
     except OSError:
         return {}
 
-    _cache["mtime"] = mtime
-    _cache["map"] = records
-    return records
+    with _cache_lock:
+        _cache["sig"] = sig
+        _cache["map"] = records
+    return dict(records)
 
 
 def get(rel_path: str) -> Optional[dict]:

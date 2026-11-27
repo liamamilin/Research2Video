@@ -103,17 +103,18 @@ def autopilot_due(state_dir: str, now: float, runtime: Runtime | None = None) ->
     Reads video.db directly (stdlib only) so this works while the web app is down. With ``runtime`` it also asks whether a
     Job with auto configs has a new report to write from."""
     import sqlite3
+    from core.sqlite_util import connect_readonly
     chain_path=Path(state_dir)/'chains.db'
     if chain_path.is_file():
         try:
-            with sqlite3.connect(f'file:{chain_path}?mode=ro',uri=True,timeout=2) as db:
+            with connect_readonly(str(chain_path), timeout=2.0) as db:
                 if db.execute("SELECT 1 FROM runs WHERE json_extract(data,'$.status') IN ('RUNNING','CANCELLING') LIMIT 1").fetchone():return True
         except sqlite3.Error:pass
     path = Path(state_dir) / 'video.db'
     if not path.is_file():
         return False
     try:
-        with sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=2) as db:
+        with connect_readonly(str(path), timeout=2.0) as db:
             if db.execute("SELECT 1 FROM autopilot_runs WHERE status = 'RUNNING' LIMIT 1").fetchone():
                 return True
             if db.execute("SELECT 1 FROM autopilot_plans WHERE enabled = 1 AND next_fire IS NOT NULL"
@@ -170,16 +171,17 @@ def poke_autopilot(runtime: Runtime, now: float, interval: float = 30.0, port: i
     except OSError:
         pass
     for host in hosts:
+        conn = http.client.HTTPConnection(host, port, timeout=5)
         try:
-            conn = http.client.HTTPConnection(host, port, timeout=5)
             conn.request('GET', '/api/health')
             body = conn.getresponse().read()
-            conn.close()
             json.loads(body)
             return True
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             continue  # not the gateway, or it is down; try the next address, then the next tick asks again
-    return True
+        finally:
+            conn.close()
+    return False
 
 
 def dispatch_once(runtime: Runtime, store: ScheduleStore, now: float | None = None, spawn=spawn_worker) -> int:

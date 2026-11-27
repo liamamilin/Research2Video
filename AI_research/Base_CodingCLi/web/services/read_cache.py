@@ -29,9 +29,9 @@ def state_revision(state_dir: str) -> tuple:
     """Fast (~0.1 ms) composite revision of video.db and platform SQLite stores."""
     vrev = store.db_revision()
     db_files = [
-        os.path.join(state_dir, "bilibili.db"),
+        os.path.join(state_dir, "platforms.db"),
         os.path.join(state_dir, "douyin.db"),
-        *sorted(glob.glob(os.path.join(state_dir, "social_*.db"))),
+        *sorted(glob.glob(os.path.join(state_dir, "platforms", "*", "queue.db"))),
     ]
     extra = tuple((_stat_pair(p), _stat_pair(p + "-wal")) for p in db_files)
     return (vrev, extra)

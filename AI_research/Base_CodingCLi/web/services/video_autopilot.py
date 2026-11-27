@@ -431,6 +431,8 @@ def _start_discovery(job: str) -> None:
 
     settings = get_settings()
     with _discovery_lock:
+        if _discovery_running(job):
+            return
         try:
             start_job(job, "autopilot", config_dir=settings.paths.config_dir, jobs_dir=settings.paths.jobs_dir)
         except Exception as exc:  # noqa: BLE001 - the job cannot start; the next tick sees it is not running
@@ -960,11 +962,16 @@ def _tick_run(run: dict, counts: Optional[dict] = None) -> int:
                 latest = next((row for row in current if row['id'] == item['id']), item)
                 ap.update_item(item['id'], retries={**(latest.get('retries') or {}), 'dispatch': 0})
         except Exception as exc:
-            failures = int((item.get('retries') or {}).get('dispatch', 0)) + 1
+            if _database_busy(exc):
+                logger.warning('video item %s waiting for local database; skipping dispatch retry increment', item['id'])
+                continue
+            current = (ap.get_run(run['id']) or {}).get('items', [])
+            latest = next((row for row in current if row['id'] == item['id']), item)
+            failures = int((latest.get('retries') or {}).get('dispatch', 0)) + 1
             note = f'任务调度失败 {failures} 次（{type(exc).__name__}）'
-            ap.update_item(item['id'], retries={**(item.get('retries') or {}), 'dispatch': failures}, note=note)
+            ap.update_item(item['id'], retries={**(latest.get('retries') or {}), 'dispatch': failures}, note=note)
             if failures >= 3:
-                _fail(item, note)
+                _fail(latest, note)
             counts.update(_in_flight(ap.list_runs(limit=None, status='RUNNING')))
             logger.warning('video item %s dispatch failed (%s)', item['id'], type(exc).__name__)
             continue
@@ -1049,6 +1056,8 @@ def start_run(spec: Optional[dict] = None, *, plan_id: Optional[str] = None, sta
     with file_lock(lock_path,timeout=30):
         mine={p.get('production') for p in chosen.get('picks',[]) if p.get('production')}
         for previous in ap.list_runs(limit=None):
+            if previous.get('status') == 'CANCELLED':
+                continue
             other=previous.get('spec') or {}
             if other.get('job')!=chosen['job'] or other.get('report_identity')!=chosen['report_identity']:
                 continue

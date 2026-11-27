@@ -536,7 +536,19 @@ class LLMClient:
         if code in _QUOTA_EXHAUSTED_CODES:
             return True
         lowered = self._short(exc, 500).lower()
-        return "insufficient balance" in lowered or "insufficient_balance" in lowered or "credit" in lowered
+        return any(
+            phrase in lowered
+            for phrase in (
+                "insufficient balance",
+                "insufficient_balance",
+                "insufficient credit",
+                "insufficient_credit",
+                "out of credits",
+                "credit balance",
+                "credits exhausted",
+                "no credits",
+            )
+        )
 
     def _model_unusable_reason(self, exc: Exception) -> str:
         """Why this model cannot serve the request, or ``""`` when a different model would not help.
@@ -754,7 +766,8 @@ class LLMClient:
                             if on_delta:
                                 on_delta(text)
                         for tc in getattr(delta, "tool_calls", None) or []:
-                            part = tool_parts.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                            tc_idx = tc.index if getattr(tc, "index", None) is not None else len(tool_parts)
+                            part = tool_parts.setdefault(tc_idx, {"id": "", "name": "", "arguments": ""})
                             if getattr(tc, "id", None):
                                 part["id"] = tc.id
                             fn = getattr(tc, "function", None)
@@ -916,7 +929,16 @@ class LLMClient:
             pass
         self._client = None
 
+    def __enter__(self) -> "LLMClient":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
     def _is_retryable(self, exc: Exception) -> bool:
+        import httpx
+        if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
+            return True
         status = getattr(exc, "status_code", None)
         if status in _RETRYABLE_STATUS:
             return True

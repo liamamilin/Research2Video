@@ -468,7 +468,7 @@ def candidate_catalog() -> tuple[list[dict], dict]:
             "(json_extract(s.topic,'$.local_video') IS NOT NULL) AS local_video,"
             f"({content_guard.PUBLISHABLE_SQL}) AS publishable,"
             "EXISTS(SELECT 1 FROM publications p WHERE p.script_id=r.script_id AND p.version=r.version "
-            "AND p.platform='bilibili' AND (p.account_uid=? OR p.account_uid='')) AS published FROM renders r JOIN scripts s ON s.id=r.script_id "
+            "AND p.platform='bilibili' AND p.removed_at='' AND (p.account_uid=? OR p.account_uid='')) AS published FROM renders r JOIN scripts s ON s.id=r.script_id "
             "JOIN script_versions v ON v.script_id=r.script_id AND v.version=r.version "
             "WHERE r.status='COMPLETED' "
             "ORDER BY r.completed_at DESC,r.created_at DESC,r.id DESC", (current,)).fetchall()
@@ -935,17 +935,19 @@ def tick() -> None:
                     1 if payload.get("ai_generated") else 0
                 )
                 bvid = bilibili.upload(credential, video_render.safe_file(render, "video.mp4"), payload, work_dir)
+                dtime = task["payload"].get("dtime")
+                # Persist SUBMITTED + bvid immediately before optional post-upload verification
+                # so a crash/timeout during verification never orphans a live Bilibili upload.
+                db.update_upload(task["id"], status="SUBMITTED", bvid=bvid, error=scheduled_note(dtime) if dtime else "")
                 if requested_stmt:
-                    verification = bilibili.verify_creation_statement(credential, bvid, requested_stmt)
                     try:
+                        verification = bilibili.verify_creation_statement(credential, bvid, requested_stmt)
                         diag_path = work_dir / "diagnostic.json"
                         diag = json.loads(diag_path.read_text()) if diag_path.is_file() else {}
                         diag["declaration_verification"] = verification
                         bilibili.upload_diagnostic(work_dir, diag)
-                    except (OSError, ValueError):
-                        pass
-                dtime = task["payload"].get("dtime")
-                db.update_upload(task["id"], status="SUBMITTED", bvid=bvid, error=scheduled_note(dtime) if dtime else "")
+                    except Exception:
+                        logger.warning("creation_statement verification skipped for %s", bvid)
             except bilibili.UploadFailed as exc:
                 db.update_upload(task["id"], status="FAILED", error=str(exc))
             except Error as exc:
@@ -979,10 +981,16 @@ def tick() -> None:
                 db.update_recovery(task["id"], {"last_checked_at": time.time(), "note": str(exc)[:200]}, expected="SUBMITTED")
         comment_tasks = db.first_comment_tasks(owner)
         if comment_tasks:
-            process_first_comment(comment_tasks[0])
+            try:
+                process_first_comment(comment_tasks[0])
+            except Exception:
+                logger.warning("first comment pass failed for %s", comment_tasks[0].get("id"))
         collection_tasks = db.collection_tasks(owner, retry_after=COLLECTION_RETRY_SECONDS)
         if collection_tasks:
-            process_collection(collection_tasks[0])
+            try:
+                process_collection(collection_tasks[0])
+            except Exception:
+                logger.warning("collection pass failed for %s", collection_tasks[0].get("id"))
         from web.services import comment_restrictions  # imports this module
         try:
             comment_restrictions.tick(owner)

@@ -83,6 +83,11 @@ class TaskRegistry:
             if prev and (prev.is_running or (prev.future is not None and not prev.future.done())):
                 self._retiring[prev.task_id] = prev
             self._tasks[job_name] = task
+            # Evict oldest finished tasks beyond cap so long-lived server processes do not leak LogBus/engine memory.
+            finished = [k for k, v in self._tasks.items() if k != job_name and not v.is_running and (v.future is None or v.future.done())]
+            if len(finished) > 200:
+                for old_key in finished[:-200]:
+                    self._tasks.pop(old_key, None)
         self._publish_activity()
         return task
 
@@ -107,6 +112,7 @@ class TaskRegistry:
         # The engine may still be blocked on I/O. Wake SSE clients immediately;
         # all_tasks keeps unfinished futures visible to safe restart checks.
         task.log_bus.write({"type": "status", "status": "cancelled"})
+        self._publish_activity()
         return True
 
     def is_running(self, job_name: str) -> bool:

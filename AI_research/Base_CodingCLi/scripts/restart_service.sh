@@ -47,42 +47,68 @@ db = Path(os.environ["RS_VIDEO_DB"])
 if not db.is_file():
     print("warn: video.db missing; skip render idle check")
     raise SystemExit(0)
-con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-n = con.execute(
-    "select count(*) from renders where status in ('RUNNING','QUEUED','PENDING')"
-).fetchone()[0]
-con.close()
-print("active renders", n)
-if n:
-    raise SystemExit("ABORT: research has active renders; pass --force to override")
+con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+try:
+    try:
+        active_renders = con.execute(
+            "select count(*) from renders where status in ('SUBMITTING','RUNNING','QUEUED','PENDING','DOWNLOADING')"
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        active_renders = 0
+    try:
+        active_scripts = con.execute(
+            "select count(*) from scripts where status in ('RESEARCHING','WRITING') or (status='DRAFT' and stage is not null)"
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        active_scripts = 0
+finally:
+    con.close()
+print("active renders", active_renders, "active scripts", active_scripts)
+if active_renders or active_scripts:
+    raise SystemExit("ABORT: research has active renders or scripts; pass --force to override")
 PY
 fi
 
 APP_PORT="$APP_PORT_DEFAULT"
 OLD_PID=""
+OLD_INSTANCE=""
 if [[ -f "$RUNTIME" ]]; then
   eval "$(
     "$PY" - "$RUNTIME" <<'PY'
 import json, shlex, sys
-rt = json.loads(open(sys.argv[1], encoding="utf-8").read())
+try:
+    rt = json.loads(open(sys.argv[1], encoding="utf-8").read())
+except Exception:
+    rt = {}
 print(f"OLD_PID={shlex.quote(str(rt.get('pid') or ''))}")
+print(f"OLD_INSTANCE={shlex.quote(str(rt.get('instance_id') or ''))}")
 print(f"APP_PORT={shlex.quote(str(rt.get('port') or 8766))}")
 if rt.get("python"):
     print(f"PY={shlex.quote(rt['python'])}")
 PY
   )"
 fi
-if [[ -z "${OLD_PID}" ]]; then
-  OLD_PID="$(lsof -nP -iTCP:${APP_PORT} -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
+
+LISTEN_PID="$(lsof -nP -iTCP:${APP_PORT} -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
+if [[ -n "${LISTEN_PID}" ]]; then
+  OLD_PID="${LISTEN_PID}"
+elif [[ -n "${OLD_PID}" ]]; then
+  # Runtime file had a stale PID that is no longer listening on APP_PORT.
+  OLD_PID=""
 fi
 
 if [[ -n "${OLD_PID}" ]]; then
   echo "stopping app pid=${OLD_PID} port=${APP_PORT}"
-  if ! kill -TERM "${OLD_PID}" 2>/tmp/rs-restart-kill.err; then
-    echo "ABORT: cannot signal pid ${OLD_PID}: $(cat /tmp/rs-restart-kill.err 2>/dev/null)" >&2
-    echo "hint: run this script in your own Terminal (outside Cursor sandbox)" >&2
-    exit 1
+  KILL_ERR="$(mktemp)"
+  trap 'rm -f "$KILL_ERR"' EXIT
+  if ! kill -TERM "${OLD_PID}" 2>"$KILL_ERR"; then
+    if kill -0 "${OLD_PID}" 2>/dev/null; then
+      echo "ABORT: cannot signal pid ${OLD_PID}: $(cat "$KILL_ERR" 2>/dev/null)" >&2
+      echo "hint: run this script in your own Terminal (outside Cursor sandbox)" >&2
+      exit 1
+    fi
   fi
+  rm -f "$KILL_ERR"
   for _ in $(seq 1 120); do
     if ! kill -0 "${OLD_PID}" 2>/dev/null \
       && ! lsof -nP -iTCP:${APP_PORT} -sTCP:LISTEN >/dev/null 2>&1; then
@@ -114,13 +140,28 @@ else
   echo "gateway not answering; starting app directly on ${APP_PORT}"
   export AI_RESEARCH_WEB_CONFIG="${AI_RESEARCH_WEB_CONFIG:-$ROOT/config/web.yaml}"
   export AI_RESEARCH_APP_PORT="$APP_PORT"
-  nohup "$PY" "$ROOT/run_web.py" serve --host 127.0.0.1 --port "$APP_PORT" \
-    >>"$LOG_DIR/manual-restart.log" 2>&1 < /dev/null &
-  echo "spawned $!"
-  disown 2>/dev/null || true
+  export RS_ROOT="$ROOT" RS_LOG="$LOG_DIR/manual-restart.log"
+  SPAWNED="$("$PY" - <<'PY'
+import os, subprocess, sys
+with open(os.environ["RS_LOG"], "ab") as log:
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(os.environ["RS_ROOT"], "run_web.py"),
+         "serve", "--host", "127.0.0.1", "--port", os.environ["AI_RESEARCH_APP_PORT"]],
+        cwd=os.environ["RS_ROOT"],
+        env=os.environ.copy(),
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+print(proc.pid)
+PY
+  )"
+  echo "spawned ${SPAWNED}"
 fi
 
-export RS_PUBLIC="$PUBLIC_URL" RS_APP_PORT="$APP_PORT" RS_RUNTIME="$RUNTIME"
+export RS_PUBLIC="$PUBLIC_URL" RS_APP_PORT="$APP_PORT" RS_RUNTIME="$RUNTIME" RS_OLD_INSTANCE="$OLD_INSTANCE"
 "$PY" - <<'PY'
 from urllib.request import urlopen
 from pathlib import Path
@@ -128,14 +169,9 @@ import json, os, time
 public = os.environ["RS_PUBLIC"].rstrip("/")
 app_port = os.environ["RS_APP_PORT"]
 runtime_path = Path(os.environ["RS_RUNTIME"])
+old_instance = os.environ.get("RS_OLD_INSTANCE") or None
 deadline = time.monotonic() + 180
 last = None
-old_instance = None
-if runtime_path.is_file():
-    try:
-        old_instance = json.loads(runtime_path.read_text(encoding="utf-8")).get("instance_id")
-    except Exception:
-        old_instance = None
 while time.monotonic() < deadline:
     for url in (f"{public}/api/live", f"http://127.0.0.1:{app_port}/api/live",
                 f"http://127.0.0.1:{app_port}/api/health"):
@@ -144,14 +180,15 @@ while time.monotonic() < deadline:
             if body.get("status") != "ok":
                 last = body
                 continue
-            # Prefer evidence the process actually flipped.
-            if runtime_path.is_file():
+            live_id = body.get("instance_id")
+            if old_instance and live_id and live_id == old_instance:
+                last = {"waiting_for_new_instance": live_id}
+                continue
+            if live_id:
+                print("ready", url, {"instance_id": live_id, "port": app_port})
+            elif runtime_path.is_file():
                 current = json.loads(runtime_path.read_text(encoding="utf-8"))
-                new_id = current.get("instance_id")
-                if old_instance and new_id == old_instance:
-                    last = {"waiting_for_new_instance": new_id}
-                    continue
-                print("ready", url, {"pid": current.get("pid"), "instance_id": new_id, "port": current.get("port")})
+                print("ready", url, {"pid": current.get("pid"), "instance_id": current.get("instance_id"), "port": current.get("port")})
             else:
                 print("ready", url, body)
             print("OK Research restarted")

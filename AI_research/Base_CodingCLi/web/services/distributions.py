@@ -16,28 +16,50 @@ def accounts() -> dict[str, dict]:
 
 def overview(scripts: list[dict]) -> dict[str, list[dict]]:
     """Batch reads, including disconnected historical accounts. Never expose provider payloads or credentials."""
-    ids = {s["id"] for s in scripts}
-    if not ids:
+    id_list = list(dict.fromkeys(s["id"] for s in scripts))
+    if not id_list:
         return {}
-    placeholders = ",".join("?" for _ in ids)
-    parameters = tuple(ids)
+    ids = set(id_list)
+    chunks = [id_list[i:i + 500] for i in range(0, len(id_list), 500)]
     profiles = accounts()
+    publications: list[dict] = []
+    drafts: list[dict] = []
     with store.connect() as conn:
-        publications = [dict(r) for r in conn.execute(f"SELECT * FROM publications WHERE script_id IN ({placeholders}) ORDER BY created_at DESC", parameters)]
-        drafts = [dict(r) for r in conn.execute(f"SELECT script_id,version,platform,account_uid,render_id,updated_at FROM distribution_drafts WHERE script_id IN ({placeholders})", parameters)]
+        for chunk in chunks:
+            ph = ",".join("?" for _ in chunk)
+            publications.extend(
+                dict(r) for r in conn.execute(
+                    f"SELECT * FROM publications WHERE removed_at = '' AND script_id IN ({ph}) ORDER BY created_at DESC",
+                    chunk,
+                )
+            )
+            drafts.extend(
+                dict(r) for r in conn.execute(
+                    f"SELECT script_id,version,platform,account_uid,render_id,updated_at FROM distribution_drafts WHERE script_id IN ({ph})",
+                    chunk,
+                )
+            )
+    publications.sort(key=lambda r: r.get("created_at") or "", reverse=True)
     tasks = []
     with platform_manager.store().connect() as conn:
-        for r in conn.execute(f"SELECT id,uid,script_id,version,render_id,status,error,bvid,updated_at FROM uploads WHERE script_id IN ({placeholders}) ORDER BY created_at DESC", parameters):
-            if r["script_id"] in ids:
-                tasks.append({**dict(r), "platform": "bilibili", "work_id": r["bvid"]})
+        for chunk in chunks:
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(f"SELECT id,uid,script_id,version,render_id,status,error,bvid,updated_at,created_at FROM uploads WHERE script_id IN ({ph}) ORDER BY created_at DESC", chunk):
+                if r["script_id"] in ids:
+                    tasks.append({**dict(r), "platform": "bilibili", "work_id": r["bvid"]})
     with douyin.store().connect() as conn:
-        for r in conn.execute(f"SELECT id,uid,script_id,version,render_id,status,error,work_id,phase,updated_at FROM jobs WHERE kind='UPLOAD' AND script_id IN ({placeholders}) ORDER BY created_at DESC", parameters):
-            if r["script_id"] in ids:
-                tasks.append({**dict(r), "platform": "douyin"})
+        for chunk in chunks:
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(f"SELECT id,uid,script_id,version,render_id,status,error,work_id,phase,updated_at,created_at FROM jobs WHERE kind='UPLOAD' AND script_id IN ({ph}) ORDER BY created_at DESC", chunk):
+                if r["script_id"] in ids:
+                    tasks.append({**dict(r), "platform": "douyin"})
     for platform in SOCIAL_PLATFORMS:
         with social_publishing.store(platform).connect() as conn:
-            for task in conn.execute(f"SELECT id,uid,script_id,version,render_id,status,error,work_id,updated_at FROM jobs WHERE kind='UPLOAD' AND script_id IN ({placeholders}) ORDER BY created_at DESC", parameters):
-                tasks.append({**dict(task), "platform": platform})
+            for chunk in chunks:
+                ph = ",".join("?" for _ in chunk)
+                for task in conn.execute(f"SELECT id,uid,script_id,version,render_id,status,error,work_id,updated_at,created_at FROM jobs WHERE kind='UPLOAD' AND script_id IN ({ph}) ORDER BY created_at DESC", chunk):
+                    tasks.append({**dict(task), "platform": platform})
+    tasks.sort(key=lambda r: r.get("created_at") or "", reverse=True)
     targets = {}
 
     def target(script_id, version, platform, owner):
@@ -51,8 +73,14 @@ def overview(scripts: list[dict]) -> dict[str, list[dict]]:
                             "task": None, "publications": [], "draft": None, "can_prepare": False, "blocked_reason": ""}
         return targets[key]
 
+    versions: set[tuple[str, int]] = set()
     with store.connect() as conn:
-        versions = {(r["script_id"], r["version"]) for r in conn.execute(f"SELECT DISTINCT script_id,version FROM renders WHERE script_id IN ({placeholders})", parameters)}
+        for chunk in chunks:
+            ph = ",".join("?" for _ in chunk)
+            versions.update(
+                (r["script_id"], r["version"])
+                for r in conn.execute(f"SELECT DISTINCT script_id,version FROM renders WHERE script_id IN ({ph})", chunk)
+            )
     versions.update((s["id"], s["current_version"]) for s in scripts)
     for script_id, version in versions:
         for platform, profile in profiles.items():

@@ -48,6 +48,25 @@ AUDIT_TIMEOUT_SECONDS = 240
 #: How long to wait for the research job beyond its own timeout.
 WAIT_SLACK_SECONDS = 300
 _active: set[str] = set()
+_active_lock = threading.Lock()
+
+
+def _claim_active(script_id: str) -> bool:
+    with _active_lock:
+        if script_id in _active:
+            return False
+        _active.add(script_id)
+        return True
+
+
+def _release_active(script_id: str) -> None:
+    with _active_lock:
+        _active.discard(script_id)
+
+
+def is_active(script_id: str) -> bool:
+    with _active_lock:
+        return script_id in _active
 
 
 class RestyleError(RuntimeError):
@@ -200,10 +219,16 @@ def start(column_key: str, topic: dict, started_by: str) -> dict:
 
 def spawn(script_id: str, started_by: str = "") -> None:
     """Run (or resume) a script in a background thread."""
-    threading.Thread(
-        target=run, args=(script_id,), kwargs={"started_by": started_by},
-        name=f"video-script-{script_id[:8]}", daemon=True,
-    ).start()
+    if not _claim_active(script_id):
+        return
+    try:
+        threading.Thread(
+            target=run, args=(script_id,), kwargs={"started_by": started_by, "_claimed": True},
+            name=f"video-script-{script_id[:8]}", daemon=True,
+        ).start()
+    except Exception:
+        _release_active(script_id)
+        raise
 
 
 #: What the adapt pipeline calls its steps -> the stage names the usage records use.
@@ -233,11 +258,10 @@ def _announce(script_id: str, phases: "telemetry.Phases"):
     return on_stage
 
 
-def run(script_id: str, *, started_by: str = "", llm_config: Optional[LLMConfig] = None) -> str:
+def run(script_id: str, *, started_by: str = "", llm_config: Optional[LLMConfig] = None, _claimed: bool = False) -> str:
     """Research then write. Returns the final status (DRAFT or FAILED)."""
-    if script_id in _active:
+    if not _claimed and not _claim_active(script_id):
         return "RUNNING"
-    _active.add(script_id)
     try:
         with store.beating(store.touch_script, script_id), _binding(script_id):
             return _run(script_id, started_by, llm_config)
@@ -250,7 +274,7 @@ def run(script_id: str, *, started_by: str = "", llm_config: Optional[LLMConfig]
         store.update_script(script_id, status="FAILED", error=f"{type(exc).__name__}: {exc}")
         return "FAILED"
     finally:
-        _active.discard(script_id)
+        _release_active(script_id)
         try:
             story_pool.reconcile()
         except Exception:  # recovery must not hide the author's original result
@@ -303,9 +327,20 @@ def _run(script_id: str, started_by: str, llm_config: Optional[LLMConfig]) -> st
             yaml_io.atomic_create(job_path, yaml_io.dump_yaml(job_spec(column, topic, script_id)))
         store.update_script(script_id, status="RESEARCHING", research_job=job_name, error=None)
 
+        import concurrent.futures
+        from web.runner.registry import TaskRegistry
+
         task = start_job(job_name, started_by or "video",
                          config_dir=settings.paths.config_dir, jobs_dir=settings.paths.jobs_dir)
-        task.future.result(timeout=column.research_timeout_seconds + WAIT_SLACK_SECONDS)
+        try:
+            task.future.result(timeout=column.research_timeout_seconds + WAIT_SLACK_SECONDS)
+        except concurrent.futures.TimeoutError:
+            current = TaskRegistry().get(job_name)
+            if current and current.task_id == task.task_id:
+                TaskRegistry().cancel(job_name)
+            store.update_script(script_id, status="FAILED",
+                                error=f"研究超时（超过 {column.research_timeout_seconds + WAIT_SLACK_SECONDS} 秒），已取消后台任务")
+            return "FAILED"
         if task.status != "success":
             state = StateManager.get(job_name) or {}
             store.update_script(script_id, status="FAILED",
@@ -1191,7 +1226,7 @@ def _version_from_plan(script_id: str, row: dict, *, report: str, report_path: s
 
 def _waiting_plan(script_id: str) -> dict:
     script = store.get_script(script_id)
-    if script is None or script["status"] != "PLAN_READY" or script_id in _active:
+    if script is None or script["status"] != "PLAN_READY" or is_active(script_id):
         raise RestyleError(f"文稿当前是 {(script or {}).get('status')}，没有等确认的方案")
     row = video_plans.pending(script_id)
     if row is None:
@@ -1201,25 +1236,35 @@ def _waiting_plan(script_id: str) -> dict:
 
 def confirm_plan(script_id: str, *, edits: Optional[dict] = None, started_by: str = "") -> dict:
     """The user confirms the waiting plan (maybe rewording it); the draft is then written in the background."""
-    row = _waiting_plan(script_id)
-    plan = row["plan"]
+    if not _claim_active(script_id):
+        raise RestyleError("文稿正在处理中，请稍候")
     try:
-        changed = video_plans.apply_edits(plan, edits or {})
-    except ValueError as exc:
-        raise RestyleError(str(exc)) from exc
-    if not video_plans.confirm(row["id"], plan=plan, edits=changed, by=started_by):
-        raise RestyleError("这份方案已经确认、重做或放弃了")
-    store.update_script(script_id, status="WRITING", stage="排队", error=None, heartbeat_at=time.time())
-    threading.Thread(target=run_from_plan, args=(script_id,), kwargs={"started_by": started_by},
-                     name=f"video-plan-write-{script_id[:8]}", daemon=True).start()
+        script = store.get_script(script_id)
+        if script is None or script["status"] != "PLAN_READY":
+            raise RestyleError(f"文稿当前是 {(script or {}).get('status')}，没有等确认的方案")
+        row = video_plans.pending(script_id)
+        if row is None:
+            raise RestyleError("没有等确认的方案")
+        plan = row["plan"]
+        try:
+            changed = video_plans.apply_edits(plan, edits or {})
+        except ValueError as exc:
+            raise RestyleError(str(exc)) from exc
+        if not video_plans.confirm(row["id"], plan=plan, edits=changed, by=started_by):
+            raise RestyleError("这份方案已经确认、重做或放弃了")
+        store.update_script(script_id, status="WRITING", stage="排队", error=None, heartbeat_at=time.time())
+        threading.Thread(target=run_from_plan, args=(script_id,), kwargs={"started_by": started_by, "_claimed": True},
+                         name=f"video-plan-write-{script_id[:8]}", daemon=True).start()
+    except Exception:
+        _release_active(script_id)
+        raise
     return {**store.get_script(script_id), "edits": changed}
 
 
-def run_from_plan(script_id: str, *, started_by: str = "", llm_config: Optional[LLMConfig] = None) -> str:
+def run_from_plan(script_id: str, *, started_by: str = "", llm_config: Optional[LLMConfig] = None, _claimed: bool = False) -> str:
     """Write the draft from the confirmed plan. A failure puts the plan back to wait, with the reason."""
-    if script_id in _active:
+    if not _claimed and not _claim_active(script_id):
         return "RUNNING"
-    _active.add(script_id)
     row = None
     try:
         with store.beating(store.touch_script, script_id), _binding(script_id):
@@ -1243,25 +1288,35 @@ def run_from_plan(script_id: str, *, started_by: str = "", llm_config: Optional[
                             error=f"按方案写稿失败：{type(exc).__name__}: {exc}")
         return "PLAN_READY"
     finally:
-        _active.discard(script_id)
+        _release_active(script_id)
 
 
 def redo_plan(script_id: str, *, note: str, started_by: str = "") -> dict:
     """Make the plan again with the user's note, in the background. The old plan waits until the new one is in."""
-    row = _waiting_plan(script_id)
     if not note.strip():
         raise RestyleError("写一句对方案的意见再重做")
-    store.update_script(script_id, status="WRITING", stage="定方案", error=None, heartbeat_at=time.time())
-    threading.Thread(target=run_redo_plan, args=(script_id, row["id"], note.strip()),
-                     kwargs={"started_by": started_by}, name=f"video-plan-redo-{script_id[:8]}", daemon=True).start()
+    if not _claim_active(script_id):
+        raise RestyleError("文稿正在处理中，请稍候")
+    try:
+        script = store.get_script(script_id)
+        if script is None or script["status"] != "PLAN_READY":
+            raise RestyleError(f"文稿当前是 {(script or {}).get('status')}，没有等确认的方案")
+        row = video_plans.pending(script_id)
+        if row is None:
+            raise RestyleError("没有等确认的方案")
+        store.update_script(script_id, status="WRITING", stage="定方案", error=None, heartbeat_at=time.time())
+        threading.Thread(target=run_redo_plan, args=(script_id, row["id"], note.strip()),
+                         kwargs={"started_by": started_by, "_claimed": True}, name=f"video-plan-redo-{script_id[:8]}", daemon=True).start()
+    except Exception:
+        _release_active(script_id)
+        raise
     return store.get_script(script_id)
 
 
 def run_redo_plan(script_id: str, plan_id: str, note: str, *, started_by: str = "",
-                  llm_config: Optional[LLMConfig] = None) -> str:
-    if script_id in _active:
+                  llm_config: Optional[LLMConfig] = None, _claimed: bool = False) -> str:
+    if not _claimed and not _claim_active(script_id):
         return "RUNNING"
-    _active.add(script_id)
     try:
         with store.beating(store.touch_script, script_id), _binding(script_id):
             script = store.get_script(script_id)
@@ -1283,7 +1338,7 @@ def run_redo_plan(script_id: str, plan_id: str, note: str, *, started_by: str = 
                             error=f"重做方案失败，原方案还在：{type(exc).__name__}: {exc}")
         return "PLAN_READY"
     finally:
-        _active.discard(script_id)
+        _release_active(script_id)
 
 
 def discard_plan(script_id: str, *, started_by: str = "") -> dict:
@@ -1302,59 +1357,70 @@ def restyle(script_id: str, *, depth: Optional[str] = None, tone: Optional[str] 
             started_by: str = "") -> dict:
     """Write a new version of a script in another style, in the background."""
     settings = get_settings()
-    script = store.get_script(script_id)
-    if script["status"] not in ("DRAFT", "APPROVED") or script_id in _active:
-        raise RestyleError(f"文稿当前是 {script['status']}，不能换风格")
-    if not script["report_path"] and not script['topic'].get('user_materials'):
-        raise RestyleError("这篇文稿没有研究报告，不能换风格")
-    if not script['topic'].get('user_materials'):
-        try:
-            report_of(script)
-        except OSError as exc:
-            raise RestyleError(f"无法使用研究报告 {script['report_path']}：{exc}") from exc
-    column = video_columns.get(settings.paths.config_dir, script["column_key"])
-    if column.writer != "adapt" and not script['topic'].get('user_materials'):
-        raise RestyleError(f"配方 {column.key} 一次写成（writing.pipeline: single），没有换风格这一步；"
-                           "要换写法就改配方的 writing.style 后重新生成")
-    style = video_styles.resolve(settings.paths.config_dir, column, depth, tone)  # StyleError → 422
-    store.update_script(script_id, status="WRITING", stage="排队", error=None, heartbeat_at=time.time())
-    thread = threading.Thread(
-        target=run_restyle, args=(script_id, style.depth.key, style.tone.key),
-        kwargs={"started_by": started_by, "previous_status": script["status"]},
-        name=f"video-restyle-{script_id[:8]}", daemon=True,
-    )
-    thread.start()
+    if not _claim_active(script_id):
+        raise RestyleError("文稿正在处理中，不能换风格")
+    try:
+        script = store.get_script(script_id)
+        if script["status"] not in ("DRAFT", "APPROVED") or (script["status"] == "DRAFT" and script.get("stage")):
+            raise RestyleError(f"文稿当前是 {script['status']}，不能换风格")
+        if not script["report_path"] and not script['topic'].get('user_materials'):
+            raise RestyleError("这篇文稿没有研究报告，不能换风格")
+        if not script['topic'].get('user_materials'):
+            try:
+                report_of(script)
+            except OSError as exc:
+                raise RestyleError(f"无法使用研究报告 {script['report_path']}：{exc}") from exc
+        column = video_columns.get(settings.paths.config_dir, script["column_key"])
+        if column.writer != "adapt" and not script['topic'].get('user_materials'):
+            raise RestyleError(f"配方 {column.key} 一次写成（writing.pipeline: single），没有换风格这一步；"
+                               "要换写法就改配方的 writing.style 后重新生成")
+        style = video_styles.resolve(settings.paths.config_dir, column, depth, tone)  # StyleError → 422
+        store.update_script(script_id, status="WRITING", stage="排队", error=None, heartbeat_at=time.time())
+        thread = threading.Thread(
+            target=run_restyle, args=(script_id, style.depth.key, style.tone.key),
+            kwargs={"started_by": started_by, "previous_status": script["status"], "_claimed": True},
+            name=f"video-restyle-{script_id[:8]}", daemon=True,
+        )
+        thread.start()
+    except Exception:
+        _release_active(script_id)
+        raise
     return store.get_script(script_id)
 
 
 def rewrite(script_id: str, *, started_by: str = "") -> dict:
     """Write a new version from the script's own report, in the background — no new research (spec/video-steps.md)."""
-    script = store.get_script(script_id)
-    if script["status"] not in ("DRAFT", "APPROVED", "FAILED") or script_id in _active:
-        raise RestyleError(f"文稿当前是 {script['status']}，不能重写")
-    if not script["report_path"] and not script["topic"].get("article") and not script["topic"].get("user_materials"):
-        raise RestyleError("这篇文稿没有研究报告，不能重写")
-    if not script['topic'].get('user_materials'):
-        try:
-            report_of(script)
-        except OSError as exc:
-            raise RestyleError(f"无法使用研究报告 {script['report_path']}：{exc}") from exc
-    store.update_script(script_id, status="WRITING", stage="排队", error=None, heartbeat_at=time.time())
-    threading.Thread(target=run_rewrite, args=(script_id,),
-                     kwargs={"started_by": started_by, "previous_status": script["status"]},
-                     name=f"video-rewrite-{script_id[:8]}", daemon=True).start()
+    if not _claim_active(script_id):
+        raise RestyleError("文稿正在处理中，不能重写")
+    try:
+        script = store.get_script(script_id)
+        if script["status"] not in ("DRAFT", "APPROVED", "FAILED") or (script["status"] == "DRAFT" and script.get("stage")):
+            raise RestyleError(f"文稿当前是 {script['status']}，不能重写")
+        if not script["report_path"] and not script["topic"].get("article") and not script["topic"].get("user_materials"):
+            raise RestyleError("这篇文稿没有研究报告，不能重写")
+        if not script['topic'].get('user_materials'):
+            try:
+                report_of(script)
+            except OSError as exc:
+                raise RestyleError(f"无法使用研究报告 {script['report_path']}：{exc}") from exc
+        store.update_script(script_id, status="WRITING", stage="排队", error=None, heartbeat_at=time.time())
+        threading.Thread(target=run_rewrite, args=(script_id,),
+                         kwargs={"started_by": started_by, "previous_status": script["status"], "_claimed": True},
+                         name=f"video-rewrite-{script_id[:8]}", daemon=True).start()
+    except Exception:
+        _release_active(script_id)
+        raise
     return store.get_script(script_id)
 
 
 def run_rewrite(script_id: str, *, started_by: str = "", previous_status: str = "DRAFT",
-                llm_config: Optional[LLMConfig] = None) -> str:
+                llm_config: Optional[LLMConfig] = None, _claimed: bool = False) -> str:
     """Rewrite from the same report in the recipe's (or the current version's) style. Returns the final status.
 
     A new version is a draft (as after a restyle); a rewrite that fails leaves the script as it was — an approved
     script stays approved, with the same approved version."""
-    if script_id in _active:
+    if not _claimed and not _claim_active(script_id):
         return "RUNNING"
-    _active.add(script_id)
     failed = previous_status
     try:
         with store.beating(store.touch_script, script_id), _binding(script_id):
@@ -1376,15 +1442,14 @@ def run_rewrite(script_id: str, *, started_by: str = "", previous_status: str = 
         store.update_script(script_id, status=failed, stage=None, error=f"重写失败：{type(exc).__name__}: {exc}")
         return failed
     finally:
-        _active.discard(script_id)
+        _release_active(script_id)
 
 
 def run_restyle(script_id: str, depth: str, tone: str, *, started_by: str = "",
-                previous_status: str = "DRAFT", llm_config: Optional[LLMConfig] = None) -> str:
+                previous_status: str = "DRAFT", llm_config: Optional[LLMConfig] = None, _claimed: bool = False) -> str:
     """Adapt the script's report in the given style. Returns the final status."""
-    if script_id in _active:
+    if not _claimed and not _claim_active(script_id):
         return "RUNNING"
-    _active.add(script_id)
     try:
         with store.beating(store.touch_script, script_id), _binding(script_id):
             settings = get_settings()
@@ -1408,7 +1473,7 @@ def run_restyle(script_id: str, depth: str, tone: str, *, started_by: str = "",
                             error=f"换风格失败：{type(exc).__name__}: {exc}")
         return previous_status
     finally:
-        _active.discard(script_id)
+        _release_active(script_id)
 
 
 def _base_adaptation(script: dict, version: Optional[int] = None) -> tuple[dict, Optional[dict]]:

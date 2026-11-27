@@ -191,13 +191,25 @@ def cancel(rid: str) -> dict:
                 TaskRegistry().cancel(row["job"])
         if row.get("batch_id"):
             batch = ap.get_run(row["batch_id"])
-            for item in owned_items(row, batch):
-                if item["state"] not in ("DONE", "FAILED", "HELD", "CANCELLED"):
-                    ap.update_item(
-                        item["id"], state="CANCELLED", note="用户停止链路接续"
-                    )
-            if len(owned_items(row, batch)) == len(batch["items"]):
-                ap.update_run(batch["id"], status="CANCELLED")
+            if batch is not None:
+                mine = owned_items(row, batch)
+                for item in mine:
+                    if item["state"] not in ("DONE", "FAILED", "HELD", "CANCELLED"):
+                        ap.update_item(
+                            item["id"], state="CANCELLED", note="用户停止链路接续"
+                        )
+                all_picks = {
+                    p.get("production")
+                    for p in (batch.get("spec") or {}).get("picks", [])
+                    if p.get("production")
+                }
+                my_outputs = set(row.get("outputs") or [])
+                owns_whole_batch = (
+                    (bool(batch["items"]) and len(mine) == len(batch["items"]))
+                    or (not batch["items"] and (not all_picks or all_picks.issubset(my_outputs)))
+                )
+                if owns_whole_batch:
+                    ap.update_run(batch["id"], status="CANCELLED")
         _cancel_renders(row)
         row.update(
             status="CANCELLING",
@@ -349,7 +361,7 @@ def _still_working(row):
         for i in owned_items(row, ap.get_run(row["batch_id"])):
             if i.get("script_id"):
                 s = store.get_script(i["script_id"]) or {}
-                if s.get("status") in ("RESEARCHING", "WRITING", "AUDITING"):
+                if store.is_script_busy(s):
                     return True
                 if any(
                     r["status"] in ("SUBMITTING", "QUEUED", "RUNNING", "DOWNLOADING")
@@ -504,12 +516,15 @@ def tick() -> None:
     """Observe durable intents; production autopilot alone advances video batches."""
     from core.fileio import file_lock
 
-    with (
-        chains.LOCK,
-        file_lock(str(Path(chains.paths().state_dir) / "chain-observer"), timeout=0),
-    ):
-        with chains.db() as d:
-            rows = [json.loads(x["data"]) for x in d.execute("SELECT data FROM runs")]
-        for row in rows:
-            if row["status"] in ("RUNNING", "CANCELLING"):
-                advance_safely(row)
+    try:
+        with (
+            chains.LOCK,
+            file_lock(str(Path(chains.paths().state_dir) / "chain-observer"), timeout=0),
+        ):
+            with chains.db() as d:
+                rows = [json.loads(x["data"]) for x in d.execute("SELECT data FROM runs")]
+            for row in rows:
+                if row["status"] in ("RUNNING", "CANCELLING"):
+                    advance_safely(row)
+    except TimeoutError:
+        return
