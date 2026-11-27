@@ -17,14 +17,24 @@ from uuid import uuid4
 from g2.music_library import MusicError, asset_id
 
 CATALOG = Path(__file__).resolve().parents[1] / 'g2/music_library/common.json'
+_CATALOG_CACHE: tuple[int, int, dict] | None = None
 
 
-def folder(data_dir: Path, identity: str) -> Path:
+def _load_catalog() -> dict:
+    global _CATALOG_CACHE
+    st = CATALOG.stat()
+    if _CATALOG_CACHE is None or _CATALOG_CACHE[:2] != (st.st_mtime_ns, st.st_size):
+        _CATALOG_CACHE = (st.st_mtime_ns, st.st_size, json.loads(CATALOG.read_text()))
+    return _CATALOG_CACHE[2]
+
+
+def folder(data_dir: Path, identity: str, *, create: bool = True) -> Path:
     root = data_dir / 'music-curation'
     target = root / asset_id(identity)
     if root.is_symlink() or target.is_symlink():
         raise MusicError('音乐验收记录路径不安全')
-    target.mkdir(parents=True, exist_ok=True)
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
     return target
 
 
@@ -65,14 +75,14 @@ def read(path: Path, checksum: str) -> dict | None:
 
 
 def definition(identity: str, checksum: str | None, source_checksum: str | None = None) -> dict | None:
-    catalog = json.loads(CATALOG.read_text())
+    catalog = _load_catalog()
     return next((item for item in catalog['assets']
                  if item['id'] == identity and (item['asset_sha256'] == checksum
                      or (not checksum and source_checksum and item.get('source_sha256') == source_checksum))), None)
 
 
 def describe(data_dir: Path, meta: dict) -> dict:
-    target = folder(data_dir, meta['id'])
+    target = folder(data_dir, meta['id'], create=False)
     checksum = meta.get('sha256')
     curated = definition(meta['id'], checksum, meta.get('source_sha256') if meta.get('kind')=='builtin' else None)
     technical = read(target / 'technical.json', checksum) if checksum else None

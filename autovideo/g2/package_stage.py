@@ -435,7 +435,9 @@ def build_package(runner, ffmpeg, ffprobe, *, config: dict, content_video: Path,
     else:
         try:
             checks = _concat_stream_copy()
-        except PackageFault:
+        except PackageFault as exc:
+            if exc.code in {"PACKAGE_SEAM_LOUDNESS", "PACKAGE_AUDIO_MISMATCH", "PACKAGE_VOICE_MISMATCH"}:
+                raise
             video_concat_mode = "reencode_fallback"
             checks = _concat_reencode()
     offset_ms = round(intro_frames * 1000 / FPS)
@@ -473,10 +475,7 @@ def build_package(runner, ffmpeg, ffprobe, *, config: dict, content_video: Path,
     (out_dir / "package.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (out_dir / "package-qa.json").write_text(json.dumps({"status": "PASS", "checks": checks}, ensure_ascii=False, indent=2) + "\n",
                                              encoding="utf-8")
-    for leftover in work.glob("*"):
-        if leftover.is_file():
-            leftover.unlink()
-    work.rmdir()
+    shutil.rmtree(work, ignore_errors=True)
     return record
 
 

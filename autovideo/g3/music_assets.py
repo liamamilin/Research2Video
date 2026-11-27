@@ -12,6 +12,7 @@ import tempfile
 from uuid import UUID, uuid4
 
 from g2.music_library import MusicError, PROJECT, asset_id, catalog, check_record, frozen_input, record, selection
+from g3.file_integrity import artifact_digest
 
 MAX_BYTES = 32 * 1024 * 1024
 MAX_SECONDS = 600
@@ -41,7 +42,7 @@ def load(data_dir: Path, identity: str) -> tuple[dict, Path]:
     try:
         meta = json.loads((folder / 'asset.json').read_text(encoding='utf-8'))
         path = folder / 'asset.wav'
-        if meta['id'] != identity or hashlib.sha256(path.read_bytes()).hexdigest() != meta['sha256']:
+        if meta['id'] != identity or artifact_digest(path) != meta['sha256']:
             raise MusicError('音乐素材校验失败，请重新导入')
         return meta, path
     except (OSError, KeyError, ValueError) as exc:
@@ -151,7 +152,11 @@ def listing(data_dir: Path) -> list[dict]:
             except MusicError: items.append({**public({k:v for k,v in item.items() if k != 'relative_path'}), 'available': False})
         else:
             path = asset_root() / item['relative_path']
-            items.append({**public({k:v for k,v in item.items() if k != 'relative_path'}), 'kind':'builtin', 'available':path.is_file() and not path.is_symlink()})
+            try:
+                is_avail = path.is_file() and not path.is_symlink()
+            except OSError:
+                is_avail = False
+            items.append({**public({k:v for k,v in item.items() if k != 'relative_path'}), 'kind':'builtin', 'available': is_avail})
     for path in sorted(root_dir(data_dir).glob('*/asset.json')):
         try:
             UUID(path.parent.name)
@@ -176,7 +181,10 @@ def freeze(data_dir: Path, input_dir: Path, request: dict) -> dict:
             parent = data_dir / 'jobs' / parent_id / 'input'
             if parent.parent.is_symlink() or parent.is_symlink() or (parent / 'input.json').is_symlink():
                 raise MusicError('父任务音乐路径不安全')
-            saved = json.loads((parent / 'input.json').read_text(encoding='utf-8'))
+            try:
+                saved = json.loads((parent / 'input.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError) as exc:
+                raise MusicError('父任务音乐配置不可用') from exc
             parent_record, source = frozen_input(parent, saved)
             if parent_record['asset'] != prior['asset']:
                 raise MusicError('父版本音乐与当前记录不一致')

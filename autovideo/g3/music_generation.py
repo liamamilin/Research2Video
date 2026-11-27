@@ -19,16 +19,23 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'g2/music_engine/generate.py'
 logger = logging.getLogger(__name__)
 
 
-def stop(process: subprocess.Popen) -> None:
+def stop(process: subprocess.Popen, grace_seconds: float = 5) -> None:
     if process.poll() is not None:
         return
     try:
         os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=5)
+        process.wait(timeout=grace_seconds)
     except ProcessLookupError:
         pass
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL); process.wait(timeout=5)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 class MusicGeneration:
@@ -44,7 +51,19 @@ class MusicGeneration:
                 try:
                     command = subprocess.check_output(['ps','-p',str(pid),'-o','command='],text=True,timeout=2)
                     if str(SCRIPT) in command and str(self.jobs.work(row['id']) / 'request.json') in command and os.getpgid(pid)==pid:
-                        os.killpg(pid,signal.SIGTERM)
+                        os.killpg(pid, signal.SIGTERM)
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            try:
+                                os.kill(pid, 0)
+                            except ProcessLookupError:
+                                break
+                            time.sleep(0.1)
+                        else:
+                            try:
+                                os.killpg(pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
                 except (OSError,subprocess.SubprocessError):
                     pass
             try:
@@ -81,27 +100,31 @@ class MusicGeneration:
         if not readiness()['ready']:
             raise GenerationError('MUSIC_NOT_READY',readiness()['message'])
         env = {**os.environ,'PYTHONDONTWRITEBYTECODE':'1','AUTOVIDEO_MUSIC_MODEL_ROOT':str(model_root())}
-        with (work / 'generation.log').open('w') as log:
+        log_path = work / 'generation.log'
+        with log_path.open('wb') as log, log_path.open('rb') as progress_stream:
+            from g3.worker import read_progress_lines
             process = subprocess.Popen([str(model_root() / 'venv/bin/python'),'-u','-B',str(SCRIPT),str(request_file)],
                 cwd=self.settings.project_root,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
-            started, stage = time.monotonic(), ''
+            started, stage, pending_log = time.monotonic(), '', b''
             try:
-                self.jobs.update(identity,runner_pid=process.pid)
+                self.jobs.update(identity, runner_pid=process.pid, only_running=True)
                 while process.poll() is None:
                     state = self.jobs.get(identity)
                     if stop_event.is_set() or state['cancel_requested']:
                         stop(process)
-                        self.jobs.update(identity,status='CANCELLED' if state['cancel_requested'] else 'FAILED',
-                            stage='CANCELLED' if state['cancel_requested'] else 'INTERRUPTED',runner_pid=None,
-                            error_code=None if state['cancel_requested'] else 'MUSIC_INTERRUPTED',
-                            error_message=None if state['cancel_requested'] else '服务已停止，原输出已保留')
+                        # Route through fail() so a cancel_requested arriving while stop() ran still wins atomically.
+                        self.jobs.fail(identity, 'MUSIC_INTERRUPTED', '服务已停止，原输出已保留')
                         return
                     if time.monotonic()-started > 900:
                         stop(process); raise GenerationError('MUSIC_TIMEOUT','音乐生成超过 15 分钟，已停止并保留日志')
-                    # The log is bounded by one 30-second inference. Only stage markers become UI status.
-                    markers = [line[12:] for line in (work/'generation.log').read_text(errors='replace').splitlines() if line.startswith('MUSIC_STAGE ')]
-                    if markers and markers[-1] != stage:
-                        stage=markers[-1]; self.jobs.update(identity,stage=stage)
+                    # Read only newly appended log bytes so polling stays O(delta).
+                    lines, pending_log = read_progress_lines(progress_stream, pending_log)
+                    for line in lines:
+                        if line.startswith('MUSIC_STAGE '):
+                            next_stage = line[12:].strip()
+                            if next_stage and next_stage != stage:
+                                stage = next_stage
+                                self.jobs.update(identity, stage=stage, only_running=True, skip_if_cancelling=True)
                     stop_event.wait(.3)
             finally:
                 stop(process)

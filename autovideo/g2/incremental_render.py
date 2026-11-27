@@ -34,9 +34,12 @@ def plan_incremental_window(
     """
     if os.environ.get("AUTOVIDEO_G2_DISABLE_INCREMENTAL_REVISION") == "1":
         return None, "disabled_by_env"
-    if compiled.get("presentation", {}).get("preset") == "information_cards":
+    preset = compiled.get("presentation", {}).get("preset")
+    if preset == "information_cards":
         return None, "fast_cards_executor"
-    for key in ("video", "narration", "style", "presentation"):
+    if preset == "illustrated_explainer" or os.environ.get("AUTOVIDEO_G2_VIDEO_FORM") == "illustrated_explainer":
+        return None, "illustrated_explainer_chapter_span"
+    for key in ("video", "narration", "style", "presentation", "assets"):
         if ir.get(key) != parent_ir.get(key):
             return None, f"{key}_changed"
     total_frames = int(compiled.get("total_frames") or 0)
@@ -52,6 +55,14 @@ def plan_incremental_window(
     for scene in scenes:
         if scene["id"] != target_scene_id and scene != parent_by_id.get(scene["id"]):
             return None, f"other_scene_changed:{scene['id']}"
+        if scene["id"] != target_scene_id:
+            story = (scene.get("props") or {}).get("story")
+            if isinstance(story, dict):
+                recap = story.get("recap")
+                if isinstance(recap, list) and target_scene_id in recap:
+                    return None, f"recap_depends_on_target:{scene['id']}"
+                if isinstance(recap, str) and recap == target_scene_id:
+                    return None, f"recap_depends_on_target:{scene['id']}"
 
     compiled_scenes = compiled.get("scenes") or []
     parent_compiled_by_id = {s["id"]: s for s in (parent_compiled.get("scenes") or [])}
@@ -188,7 +199,17 @@ def try_incremental_render(
     if window is None:
         return {"used": False, "reason": reason}
 
-    parent_video = parent_dir / "artifacts" / pipeline.VIDEO_FILENAME
+    # Episode navigation burns agenda/footer overlays onto VIDEO_FILENAME and saves
+    # the clean content video at episode-navigation/original-content.mp4. Reuse the
+    # clean video so verify_media() does not burn episode navigation a second time.
+    nav_receipt = parent_dir / "artifacts" / "episode-navigation.json"
+    clean_nav_video = parent_dir / "artifacts" / "episode-navigation" / "original-content.mp4"
+    if nav_receipt.is_file():
+        if not clean_nav_video.is_file():
+            return {"used": False, "reason": "episode_navigation_original_missing"}
+        parent_video = clean_nav_video
+    else:
+        parent_video = parent_dir / "artifacts" / pipeline.VIDEO_FILENAME
     ok, probe_reason = _probe_parent_video(pipeline, parent_video, compiled)
     if not ok:
         return {"used": False, "reason": probe_reason}

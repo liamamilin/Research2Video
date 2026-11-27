@@ -60,6 +60,14 @@ echo "== AutoVideo restart =="
 echo "root=$ROOT"
 echo "python=$PY"
 
+# Serialize with AutoVideo.app launcher (g3/launcher/launch.py uses the same start.lock).
+LOCK_FILE="$LOG_DIR/start.lock"
+exec 9>>"$LOCK_FILE"
+"$PY" -c 'import fcntl, sys; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null || {
+  echo "ABORT: another AutoVideo start/restart holds $LOCK_FILE" >&2
+  exit 1
+}
+
 if [[ "$FORCE" -ne 1 ]]; then
   "$PY" - <<PY
 from urllib.request import build_opener, ProxyHandler
@@ -72,18 +80,38 @@ except Exception as exc:
     raise SystemExit(0)
 print("summary", summary)
 if int(summary.get("running") or 0) != 0:
-    raise SystemExit("ABORT: AutoVideo has running jobs; pass --force to override")
+    raise SystemExit("ABORT: AutoVideo has running video jobs; pass --force to override")
+try:
+    music_items = json.load(opener.open("${BASE}/api/music-jobs?limit=20", timeout=5)).get("items", [])
+    active_music = [item for item in music_items if item.get("status") in {"QUEUED", "RUNNING"}]
+    print("active_music", len(active_music))
+    if active_music:
+        raise SystemExit("ABORT: AutoVideo has active music jobs; pass --force to override")
+except SystemExit:
+    raise
+except Exception as exc:
+    print("warn: cannot read music jobs (%s)" % exc)
 PY
 fi
 
 OLD_PID="$(lsof -nP -iTCP:${PORT} -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
 if [[ -n "${OLD_PID}" ]]; then
-  echo "stopping pid=${OLD_PID}"
-  if ! kill -TERM "${OLD_PID}" 2>/tmp/av-restart-kill.err; then
-    echo "ABORT: cannot signal pid ${OLD_PID}: $(cat /tmp/av-restart-kill.err 2>/dev/null)" >&2
-    echo "hint: run this script in your own Terminal (outside Cursor sandbox)" >&2
+  OLD_CMD="$(ps -p "${OLD_PID}" -o command= 2>/dev/null || true)"
+  if [[ "$OLD_CMD" != *"g3.app"* && "$OLD_CMD" != *"uvicorn"* ]]; then
+    echo "ABORT: port ${PORT} is owned by unexpected process pid=${OLD_PID}: ${OLD_CMD}" >&2
     exit 1
   fi
+  echo "stopping pid=${OLD_PID}"
+  KILL_ERR="$(mktemp)"
+  trap 'rm -f "$KILL_ERR"' EXIT
+  if ! kill -TERM "${OLD_PID}" 2>"$KILL_ERR"; then
+    if kill -0 "${OLD_PID}" 2>/dev/null; then
+      echo "ABORT: cannot signal pid ${OLD_PID}: $(cat "$KILL_ERR" 2>/dev/null)" >&2
+      echo "hint: run this script in your own Terminal (outside Cursor sandbox)" >&2
+      exit 1
+    fi
+  fi
+  rm -f "$KILL_ERR"
   for _ in $(seq 1 90); do
     if ! kill -0 "${OLD_PID}" 2>/dev/null \
       && ! lsof -nP -iTCP:${PORT} -sTCP:LISTEN >/dev/null 2>&1; then
@@ -132,7 +160,7 @@ PY
 )"
 echo "spawned ${SPAWNED}"
 
-export AV_BASE="$BASE" AV_PORT="$PORT" AV_META="$META_FILE"
+export AV_BASE="$BASE" AV_PORT="$PORT" AV_META="$META_FILE" AV_SPAWNED="$SPAWNED"
 "$PY" - <<'PY'
 from urllib.request import build_opener, ProxyHandler
 from datetime import datetime
@@ -141,10 +169,15 @@ import json, os, time, subprocess
 base = os.environ["AV_BASE"]
 port = os.environ["AV_PORT"]
 meta = Path(os.environ["AV_META"])
+spawned = int(os.environ["AV_SPAWNED"])
 opener = build_opener(ProxyHandler({}))
 deadline = time.monotonic() + 60
 last = None
 while time.monotonic() < deadline:
+    try:
+        os.kill(spawned, 0)
+    except ProcessLookupError:
+        raise SystemExit(f"AutoVideo child pid={spawned} exited early during startup; check server.log")
     try:
         health = json.load(opener.open(f"{base}/api/health", timeout=2))
         schema = json.load(opener.open(f"{base}/openapi.json", timeout=2))

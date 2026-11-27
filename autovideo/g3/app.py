@@ -40,7 +40,8 @@ from g3.worker import G2ProcessRunner, SingleWorker
 
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
-ARTIFACT_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,40}\.(?:mp4|srt|json|txt|wav|png)$")
+ARTIFACT_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,40}\.(?:mp4|srt|json|txt|wav|png|jpg)$")
+_LLM_CONFIG_LOCK = __import__("threading").Lock()
 
 
 class CreativeIntent(BaseModel):
@@ -604,20 +605,25 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
     def put_llm_config(payload: dict):
         saved = checked_llm_settings(payload)
         path = settings.llm_settings_file
-        if "fallback_providers" not in saved:
-            # the settings page does not edit the cross-service chain: saving the model there must not erase it
-            previous = llm_provider.read_settings(str(path)).get("fallback_providers")
-            if previous:
-                saved["fallback_providers"] = previous
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
-        temp.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, path)
+        with _LLM_CONFIG_LOCK:
+            if "fallback_providers" not in saved:
+                # the settings page does not edit the cross-service chain: saving the model there must not erase it
+                previous = llm_provider.read_settings(str(path)).get("fallback_providers")
+                if previous:
+                    saved["fallback_providers"] = previous
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+            try:
+                temp.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(temp, path)
+            finally:
+                temp.unlink(missing_ok=True)
         return llm_state()[2]
 
     @application.delete("/api/config/llm")
     def reset_llm_config():
-        settings.llm_settings_file.unlink(missing_ok=True)
+        with _LLM_CONFIG_LOCK:
+            settings.llm_settings_file.unlink(missing_ok=True)
         return llm_state()[2]
 
     @application.post("/api/config/llm/test")
@@ -626,7 +632,7 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
         if payload:
             saved = checked_llm_settings(payload)
             environ = {**settings.llm_environ(), "AUTOVIDEO_LLM_SETTINGS_FILE": ""}
-            candidate = settings.data_dir / "llm-settings.candidate.json"
+            candidate = settings.data_dir / f"llm-settings.candidate.{uuid4().hex}.json"
             candidate.parent.mkdir(parents=True, exist_ok=True)
             candidate.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
             try:
@@ -652,11 +658,17 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
         if voice_id not in VOICE_IDS:raise _error(404,"VOICE_NOT_FOUND","声音不存在。")
         check_voice(voice_id)
         import subprocess
-        path=settings.project_root/"g3/data/voice-samples"/voice_id/"sample.wav"
+        path=settings.data_dir/"voice-samples"/voice_id/"sample.wav"
+        legacy=settings.project_root/"g3/data/voice-samples"/voice_id/"sample.wav"
+        if not path.is_file() and legacy.is_file():
+            path = legacy
         if not path.is_file():
             try:
-                result=subprocess.run([str(settings.g2_python),str(settings.project_root/"g2/voice_preview.py"),voice_id],cwd=settings.project_root,capture_output=True,timeout=300)
+                env = {**os.environ, "AUTOVIDEO_DATA_DIR": str(settings.data_dir)}
+                result=subprocess.run([str(settings.g2_python),str(settings.project_root/"g2/voice_preview.py"),voice_id],cwd=settings.project_root,env=env,capture_output=True,timeout=300)
                 if result.returncode:raise RuntimeError("local voice failed")
+                if not path.is_file() and legacy.is_file():
+                    path = legacy
             except (OSError,RuntimeError,subprocess.TimeoutExpired) as exc:
                 raise _error(503,"VOICE_SAMPLE_FAILED","本地声音试听生成失败，请稍后重试或选择其他声音。") from exc
         return FileResponse(path,media_type="audio/wav")
@@ -932,10 +944,20 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
         except CreativeResourceError as exc:
             raise _error(422, "PRODUCTION_RECIPE_INVALID", str(exc)) from exc
         except (OSError, StoreError) as exc:
-            if getattr(exc, "code", "") == "IDEMPOTENCY_CONFLICT":
-                raise _error(409, exc.code, str(exc)) from exc
-            raise _error(500, getattr(exc, "code", "WORKSPACE_CREATE_FAILED"), "无法创建安全的任务工作区。") from exc
+            code = getattr(exc, "code", "")
+            if code == "IDEMPOTENCY_CONFLICT":
+                raise _error(409, code, str(exc)) from exc
+            if code in {"STORAGE_OFFLINE", "STORAGE_MIGRATING"}:
+                raise _error(503, code, str(exc)) from exc
+            raise _error(500, code or "WORKSPACE_CREATE_FAILED", "无法创建安全的任务工作区。") from exc
         return response(job)
+
+    def _require_job_uuid(job_id: str) -> str:
+        try:
+            UUID(job_id)
+        except ValueError as exc:
+            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
+        return job_id
 
     @application.get("/api/jobs")
     def list_jobs(limit: int = Query(default=20, ge=1, le=50), offset: int = Query(default=0, ge=0),
@@ -946,38 +968,32 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
 
     @application.get("/api/jobs/{job_id}")
     def get_job(job_id: str):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
             return store.get_job(job_id)
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
         except StoreError as exc:
             raise _error(404, exc.code, str(exc)) from exc
 
     @application.get("/api/jobs/{job_id}/editable-content")
     def editable_content(job_id: str):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
             return store.editable_content(job_id)
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
         except StoreError as exc:
             raise _error(404 if exc.code == "JOB_NOT_FOUND" else 409, exc.code, str(exc)) from exc
 
     @application.get("/api/jobs/{job_id}/revisions")
     def revisions(job_id: str):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
             return {"items": store.content_revisions(job_id)}
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
         except StoreError as exc:
             raise _error(404, exc.code, str(exc)) from exc
 
     @application.post("/api/jobs/{job_id}/revisions", status_code=202)
     def create_revision(job_id: str, request: ContentRevisionRequest):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
             parent = store.get_job(job_id)
             if parent["status"] not in {"COMPLETED", "FAILED", "CANCELLED"}:
                 raise _error(409, "REVISION_NOT_ALLOWED", "请在当前任务结束后创建修订版。")
@@ -1022,21 +1038,23 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
             raise _error(422, "BRAND_INVALID", str(exc)) from exc
         except ImageImportError as exc:
             raise _error(409, "CREATIVE_IMAGE_INVALID", str(exc)) from exc
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
+        except PackageConfigError as exc:
+            raise _error(422, "PACKAGING_INVALID", str(exc)) from exc
+        except ProductionPlanError as exc:
+            raise _error(422, "PRODUCTION_PLAN_INVALID", str(exc)) from exc
+        except CreativeResourceError as exc:
+            raise _error(422, "PRODUCTION_RECIPE_INVALID", str(exc)) from exc
+        except MusicError as exc:
+            raise _error(422, "MUSIC_INVALID", str(exc)) from exc
         except StoreError as exc:
-            raise _error(404 if exc.code == "JOB_NOT_FOUND" else 409, exc.code, str(exc)) from exc
+            status_code = 503 if exc.code in {"STORAGE_OFFLINE", "STORAGE_MIGRATING"} else (404 if exc.code == "JOB_NOT_FOUND" else 409)
+            raise _error(status_code, exc.code, str(exc)) from exc
 
     @application.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
-            job = store.get_job(job_id)
-            if job["status"] not in {"QUEUED", "RUNNING"}:
-                raise _error(409, "INVALID_STATE", "只有等待或运行中的任务可以取消。")
             return store.request_cancel(job_id)
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
         except StoreError as exc:
             code = 404 if exc.code == "JOB_NOT_FOUND" else 409
             raise _error(code, exc.code, str(exc)) from exc
@@ -1093,8 +1111,8 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
 
     @application.post("/api/jobs/{job_id}/scene-images/{scene_id}/regenerate", status_code=202)
     def regenerate_scene(job_id: str, scene_id: str, request: SceneRegenerationRequest):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
             readiness = preflight(settings)
             renderer_ready = (readiness.get("checks") or {}).get("remotion_renderer", readiness.get("ready"))
             if not renderer_ready:
@@ -1105,10 +1123,10 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
             job = store.create_scene_edit_job(edited_job_id, job_id, scene_id, request.prompt_extra)
             return {"job_id": edited_job_id, "parent_job_id": job_id, "scene_id": scene_id,
                     "status": job["status"], "status_url": f"/api/jobs/{edited_job_id}"}
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
+        except (BrandError, PackageConfigError, ProductionPlanError, CreativeResourceError, MusicError) as exc:
+            raise _error(422, "SCENE_EDIT_CONFIG_INVALID", str(exc)) from exc
         except StoreError as exc:
-            code = 404 if exc.code in {"JOB_NOT_FOUND", "SCENE_IMAGE_NOT_FOUND"} else 409
+            code = 503 if exc.code in {"STORAGE_OFFLINE", "STORAGE_MIGRATING"} else (404 if exc.code in {"JOB_NOT_FOUND", "SCENE_IMAGE_NOT_FOUND"} else 409)
             raise _error(code, exc.code, str(exc)) from exc
 
     @application.get("/api/jobs/{job_id}/scene-images/{scene_id}")

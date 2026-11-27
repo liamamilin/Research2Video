@@ -177,7 +177,7 @@ export function flowCameraAt(scene:any,frame:number,overviewOnly=false) {
         width:label.length*layout.edge_font_size+20,height:layout.edge_font_size+12}]:[])];
   })]);
   const wholePose=fitFrame(bounds(whole),view,{x:60,y:40},36/whole.font_size);
-  const shots=shotsFor(scene),shot=shots.filter(s=>s.frame<=frame).slice(-1)[0];
+  const shots=shotsFor(scene),shot=shots.filter(s=>s.frame<=frame).slice(-1)[0]??shots[0];
   const detail=(p.layout_views??[]).find((v:any)=>v.targets.length===shot.targets.length&&v.targets.every((t:string)=>shot.targets.includes(t)));
   const useDetail=!overviewOnly && whole.font_size*wholePose.zoom<30 && shot.kind==='focus' && !!detail;
   const layout=useDetail?detail.layout:whole;

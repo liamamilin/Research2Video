@@ -133,9 +133,9 @@ def render(pipeline, compiled: dict, *, renderer_root: Path | None = None) -> No
     root = pipeline.ARTIFACTS / 'hybrid-cards'
     root.mkdir(exist_ok=False)
     assets = pipeline.ASSETS / 'hybrid-cards'
-    if assets.exists() and saved.get('parent_job_id'):
-        # A media revision copied the parent's fixtures; keep them as evidence
-        # and draw new card assets for the newly measured/retimed timeline.
+    if assets.exists():
+        # A media revision or checkpoint retry copied the prior fixtures; keep them
+        # as evidence and write fresh card assets under a run-scoped directory.
         assets = pipeline.ASSETS / f'hybrid-cards-{pipeline.RUN_ID}'
     assets.mkdir(exist_ok=False)
     record = pipeline.packaging_record()

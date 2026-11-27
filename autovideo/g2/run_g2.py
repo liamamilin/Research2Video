@@ -218,7 +218,23 @@ def digest(path: Path) -> str:
 
 def write_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _load_saved_input() -> dict:
+    input_path = PROJECT_INPUT.parent / "input.json"
+    if not input_path.is_file() or input_path.is_symlink():
+        return {}
+    try:
+        data = json.loads(input_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def append_log(path: Path, value: dict) -> None:
@@ -242,7 +258,7 @@ def load_deepseek_api_key(env_path: Path | None = None, environ: dict[str, str] 
     """Read the chosen provider's local key without printing it or adding it to request artifacts."""
     provider = llm_provider.load(env_path, environ) if environ is not None else PROVIDER
     value = llm_provider.api_key(provider, env_path, environ)
-    if not value:
+    if provider.needs_key and not value:
         raise G2Fault(provider.code("API_KEY_MISSING"), f"在项目根目录 .env 的 {provider.key_env} 中填写 key 后再运行")
     return value
 
@@ -380,10 +396,11 @@ def deepseek_json_call(stage: str, messages: list[dict[str, str]], schema: dict,
     response_path = CALLS_DIR / f"{call_id}.response.json"
     write_json(request_path, body)
     api_key = load_deepseek_api_key(PROJECT / ".env")
+    headers = {"Content-Type": "application/json", **PROVIDER.request_headers(RUN_ID)}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(PROVIDER.url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}",
-                                              **PROVIDER.request_headers(RUN_ID)},
-                                     method="POST")
+                                     headers=headers, method="POST")
     started = time.monotonic()
 
     def record_failed_request(error_type: str, *, http_status: int | None = None) -> None:
@@ -439,7 +456,7 @@ def deepseek_json_call(stage: str, messages: list[dict[str, str]], schema: dict,
             return deepseek_json_call(stage, messages, schema, attempt, _request_no=_request_no + 1)
         code = PROVIDER.code("AUTH_FAILED" if exc.code in {401, 403} else ("RATE_LIMIT" if exc.code == 429 else "HTTP_ERROR"))
         raise G2Fault(code, f"{PROVIDER.label} returned HTTP {exc.code}; response body and Authorization header were omitted") from exc
-    except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.IncompleteRead) as exc:
+    except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException) as exc:
         elapsed = time.monotonic() - started
         error = {"call_id": call_id, "provider": PROVIDER.name, "error_type": type(exc).__name__,
                  "elapsed_seconds": round(elapsed, 3)}
@@ -730,7 +747,7 @@ def _watch_mlx_chapters(plan: dict, cached_ids: set[str], stop_event: threading.
                 try:
                     samples, sample_rate = sf.read(SEGMENTS_DIR / f"{seg['id']}.wav", dtype="float32")
                     samples = pauses.trim(samples, sample_rate)
-                except (OSError, ValueError):
+                except (OSError, ValueError, sf.SoundFileError):
                     # Transient read/flush error on external storage: retry on next poll without corrupting cursor.
                     return True
                 samples = np.asarray(samples, dtype=np.float32)
@@ -1074,8 +1091,11 @@ def add_narration_check(qa: dict) -> None:
 
 
 def _run_fixed_command(label: str, argv: list[str | Path], cwd: Path, timeout: int = 900) -> str:
+    import signal
     executable = Path(argv[0]).resolve()
-    allowlist = {NODE.resolve(), PYTHON.resolve(), FFMPEG.resolve(), FFPROBE.resolve(), qwen_paths(PROJECT)[0].resolve()}  # the voice runtime also runs VoxCPM2
+    allowlist = {PYTHON.resolve(), FFMPEG.resolve(), FFPROBE.resolve(), qwen_paths(PROJECT)[0].resolve()}  # the voice runtime also runs VoxCPM2
+    if str(NODE):
+        allowlist.add(NODE.resolve())
     if executable not in allowlist:
         raise G2Fault("EXECUTABLE_NOT_ALLOWLISTED", f"refusing to execute {executable}")
     args = list(map(str, argv))
@@ -1083,26 +1103,42 @@ def _run_fixed_command(label: str, argv: list[str | Path], cwd: Path, timeout: i
     output_path = LOGS / f"{label}.log"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     timed_out = False
-    result = None
+    return_code: int | None = None
     # Write as the command runs: renderer output remains inspectable during
     # long work and survives a timeout or interruption without buffering in RAM.
     with output_path.open("wb") as output_stream:
+        proc = subprocess.Popen(args, cwd=cwd, stdout=output_stream, stderr=subprocess.STDOUT,
+                                env=os.environ.copy(), start_new_session=True)
         try:
-            result = subprocess.run(args, cwd=cwd, stdout=output_stream, stderr=subprocess.STDOUT,
-                                    timeout=timeout, check=False, env=os.environ.copy())
+            return_code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
     item = {"time_utc": datetime.now(timezone.utc).isoformat(), "label": label, "argv": args,
-            "cwd": str(cwd), "exit_code": result.returncode if result else None, "elapsed_seconds": round(time.monotonic() - started, 3),
+            "cwd": str(cwd), "exit_code": return_code, "elapsed_seconds": round(time.monotonic() - started, 3),
             "output": str(output_path.relative_to(PROJECT))}
     if timed_out:
         item.update(error_code="COMMAND_TIMEOUT", timeout_seconds=timeout)
     append_log(COMMANDS_PATH, item)
     if timed_out:
         raise G2Fault("COMMAND_TIMEOUT", f"{label} exceeded {timeout}s; see {output_path}")
-    assert result is not None
-    if result.returncode:
-        raise G2Fault("COMMAND_FAILED", f"{label} exited {result.returncode}; see {output_path}")
+    assert return_code is not None
+    if return_code:
+        raise G2Fault("COMMAND_FAILED", f"{label} exited {return_code}; see {output_path}")
     return output_path.read_text(encoding="utf-8", errors="replace")
 
 
@@ -1115,7 +1151,7 @@ def ensure_renderer_dependency_link(renderer: Path) -> Path:
             actual = dependency_link.resolve(strict=True)
         except FileNotFoundError:
             # A stale absolute link can remain after moving the project directory.
-            dependency_link.unlink()
+            dependency_link.unlink(missing_ok=True)
         else:
             if actual != expected:
                 raise G2Fault("RENDERER_DEPENDENCY_MISMATCH", "renderer node_modules points outside this checkout's vendored packages")
@@ -1124,7 +1160,11 @@ def ensure_renderer_dependency_link(renderer: Path) -> Path:
         if dependency_link.resolve(strict=True) != expected:
             raise G2Fault("RENDERER_DEPENDENCY_MISMATCH", "renderer node_modules is not the vendored dependency directory")
         return dependency_link
-    dependency_link.symlink_to(expected, target_is_directory=True)
+    try:
+        dependency_link.symlink_to(expected, target_is_directory=True)
+    except FileExistsError:
+        if dependency_link.resolve(strict=True) != expected:
+            raise G2Fault("RENDERER_DEPENDENCY_MISMATCH", "renderer node_modules points outside this checkout's vendored packages")
     return dependency_link
 
 
@@ -1140,7 +1180,6 @@ def render(compiled: dict, scene_backdrops: dict[str, str] | None = None,
             return render_cards(sys.modules[__name__], compiled)
         except ValueError as exc:
             raise G2Fault("FAST_CARD_LAYOUT_INVALID", str(exc)) from exc
-    package_request_from_intent()
     if hybrid_segment is None and PACKAGING_INPUT and PACKAGING_INPUT.get("production_plan"):
         plan = PACKAGING_INPUT["production_plan"]
         write_json(ARTIFACTS / "production-execution.json", {
@@ -1270,9 +1309,11 @@ def verify_media(compiled: dict, alignment: dict) -> dict:
             info["covered_by_episode_card"] = True
     keyframe_dir = ARTIFACTS / "keyframes"
     keyframe_dir.mkdir(parents=True, exist_ok=True)
+    for stale in keyframe_dir.glob("frame-*.png"):
+        stale.unlink(missing_ok=True)
     expression = "+".join(f"eq(n\\,{frame})" for frame in sorted(frame_targets))
     _run_fixed_command("sample-frames", [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", VIDEO_PATH,
-                         "-vf", f"select={expression}", "-vsync", "0", keyframe_dir / "frame-%03d.png"], PROJECT)
+                         "-vf", f"select={expression}", "-vsync", "0", keyframe_dir / "frame-%06d.png"], PROJECT)
     frame_files = sorted(keyframe_dir.glob("frame-*.png"))
     if len(frame_files) != len(frame_targets):
         raise G2Fault("KEYFRAME_EXTRACTION_MISMATCH", f"expected {len(frame_targets)}, got {len(frame_files)}")
@@ -1590,7 +1631,7 @@ def run_all() -> dict:
         raise G2Fault("CONTENT_FORM_UNSUPPORTED", "请选择流程动态图解或简洁信息动效以按内容组织")
     narration = run_step("narration-plan", narration_stage)
     from g2 import explanation
-    saved_visuals = json.loads((PROJECT_INPUT.parent / "input.json").read_text(encoding="utf-8"))
+    saved_visuals = _load_saved_input()
     if explanation.enabled(saved_visuals, form):
         narration, alignment, plan = run_planning_stages(narration,
             lambda final, measured: explanation.plan_storyboard(sys.modules[__name__], final, saved_visuals, measured),
@@ -1624,7 +1665,7 @@ def run_all() -> dict:
         from g2 import creative_forms
         narration, alignment, board = run_planning_stages(narration,
             lambda final: creative_forms.plan_storyboard(sys.modules[__name__], final, form))
-        saved_images = json.loads((PROJECT_INPUT.parent / "input.json").read_text(encoding="utf-8"))
+        saved_images = _load_saved_input()
         if form == "illustrated_explainer" and not saved_images.get("slideshow_images_resolved"):
             from g2 import illustration
             assets, extras = run_step("draw-things-backgrounds", illustration.generate, sys.modules[__name__], narration,
@@ -1638,7 +1679,7 @@ def run_all() -> dict:
                 board = creative_forms.attach_illustrations(board, assets, narration,
                     creative_forms.chapter_extras(saved_images, len(narration.get("chapters") or [])))
             else:
-                saved_images = json.loads((PROJECT_INPUT.parent / "input.json").read_text(encoding="utf-8"))
+                saved_images = _load_saved_input()
                 board = creative_forms.attach_materials(board, assets, saved_images)
                 if saved_images.get('visual_storytelling'):
                     from g2.shot_director import attach
@@ -1739,10 +1780,12 @@ def run_all() -> dict:
     else:
         skip_step("draw-things-backgrounds", "本任务未启用 Draw Things 场景背景")
     compiled = run_step("compile-ir", validate_compile_stage, narration, board, alignment)
-    run_step("render", render, compiled, scene_backdrops)
+    renderer_root = RUN_ROOT / "renderer"
+    run_step("render", lambda: render(compiled, scene_backdrops, renderer_root=renderer_root))
     qa = run_step("verify-media", verify_media, compiled, alignment)
+    add_narration_check(qa)
     write_call_summary()
-    write_manifest()
+    write_manifest(renderer_root=renderer_root)
     return qa
 
 
@@ -1839,7 +1882,7 @@ if __name__ == "__main__":
         else:
             run_step("package", run_package_stage, package_request)
         from g2.music_mix import run as run_music_mix
-        saved_music = json.loads(Path(os.environ["AUTOVIDEO_G2_INTENT_FILE"]).read_text()) if os.environ.get("AUTOVIDEO_G2_INTENT_FILE") else {}
+        saved_music = PACKAGING_INPUT or (json.loads(Path(os.environ["AUTOVIDEO_G2_INTENT_FILE"]).read_text()) if os.environ.get("AUTOVIDEO_G2_INTENT_FILE") else {})
         if (saved_music.get("background_music") or {}).get("enabled") or sys.argv[1] == "music-revision":
             run_step("mix-background-music", lambda: run_music_mix(sys.modules[__name__], saved_music, force=sys.argv[1] == "music-revision"))
         else:

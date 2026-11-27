@@ -17,8 +17,11 @@ def project_path(project: Path, path: Path) -> Path:
     data = project / "g3/data"
     aliases = sorted(data.iterdir()) if data.is_dir() else []
     for alias in [*aliases, project / "g2/runs"]:
-        if alias.is_symlink() and alias.is_dir():
-            target = alias.resolve()
-            if resolved.is_relative_to(target):
-                return alias / resolved.relative_to(target)
+        try:
+            if alias.is_symlink() and alias.is_dir():
+                target = alias.resolve()
+                if resolved.is_relative_to(target):
+                    return alias / resolved.relative_to(target)
+        except OSError:
+            continue
     raise ValueError("Path must remain inside the project or its configured video storage")

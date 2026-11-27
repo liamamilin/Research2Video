@@ -63,52 +63,58 @@ def _connect(sock_path: Path, timeout: float = 5.0) -> socket.socket:
 
 
 def _ensure_daemon(sock_path: Path, version: str) -> bool:
-    if sock_path.exists():
-        try:
-            with _connect(sock_path, timeout=3.0) as sock:
-                sock.sendall((json.dumps({"op": "ping"}) + "\n").encode("utf-8"))
-                line = sock.makefile("r", encoding="utf-8").readline()
-                info = json.loads(line) if line else {}
-                if info.get("ok") and info.get("version") == version:
-                    return True
-                # Code changed on disk: ask stale daemon to shut down cleanly.
-                with _connect(sock_path, timeout=2.0) as shutdown_sock:
-                    shutdown_sock.sendall((json.dumps({"op": "shutdown"}) + "\n").encode("utf-8"))
-                time.sleep(0.3)
-        except TimeoutError:
-            # Daemon is alive and busy serving a request; do not unlink its active socket.
-            return False
-        except OSError:
-            try:
-                sock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    import fcntl
     sock_path.parent.mkdir(parents=True, exist_ok=True)
-    log_dir = ROOT / "g3/data/launcher"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / "mlx-worker.log"
-    with open(log_path, "ab") as log_file:
-        subprocess.Popen(
-            [sys.executable, str(ROOT / "g2/mlx_daemon.py"), "--socket", str(sock_path)],
-            cwd=str(ROOT),
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=log_file,
-            start_new_session=True,
-        )
-    deadline = time.monotonic() + 8.0
-    while time.monotonic() < deadline:
+    lock_path = sock_path.with_suffix(".start.lock")
+    with lock_path.open("a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         if sock_path.exists():
             try:
-                with _connect(sock_path, timeout=2.0) as sock:
+                with _connect(sock_path, timeout=3.0) as sock:
                     sock.sendall((json.dumps({"op": "ping"}) + "\n").encode("utf-8"))
                     line = sock.makefile("r", encoding="utf-8").readline()
-                    if line and json.loads(line).get("ok"):
+                    info = json.loads(line) if line else {}
+                    if info.get("ok") and info.get("version") == version:
                         return True
+                    # Code changed on disk: ask stale daemon to shut down cleanly and wait briefly for socket removal.
+                    with _connect(sock_path, timeout=2.0) as shutdown_sock:
+                        shutdown_sock.sendall((json.dumps({"op": "shutdown"}) + "\n").encode("utf-8"))
+                    wait_until = time.monotonic() + 3.0
+                    while sock_path.exists() and time.monotonic() < wait_until:
+                        time.sleep(0.1)
+            except TimeoutError:
+                # Daemon is alive and busy serving a request; do not unlink its active socket.
+                return False
             except OSError:
-                pass
-        time.sleep(0.15)
-    return False
+                try:
+                    sock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        log_dir = ROOT / "g3/data/launcher"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "mlx-worker.log"
+        with open(log_path, "ab") as log_file:
+            subprocess.Popen(
+                [sys.executable, str(ROOT / "g2/mlx_daemon.py"), "--socket", str(sock_path)],
+                cwd=str(ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=log_file,
+                start_new_session=True,
+            )
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if sock_path.exists():
+                try:
+                    with _connect(sock_path, timeout=2.0) as sock:
+                        sock.sendall((json.dumps({"op": "ping"}) + "\n").encode("utf-8"))
+                        line = sock.makefile("r", encoding="utf-8").readline()
+                        if line and json.loads(line).get("ok"):
+                            return True
+                except OSError:
+                    pass
+            time.sleep(0.15)
+        return False
 
 
 def call_daemon(payload: dict, *, root: Path = ROOT, on_log=None) -> bool:
@@ -229,39 +235,38 @@ def serve(sock_path: Path, *, idle_seconds: float | None = None) -> None:
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(sock_path))
     os.chmod(sock_path, 0o600)
+    bound_ino = sock_path.stat().st_ino
     server.listen(8)
     version = code_version()
     cache = _ModelCache()
-    last_activity = time.monotonic()
-    should_stop = False
+    state_lock = threading.Lock()
+    state = {"last_activity": time.monotonic(), "active_jobs": 0}
+    stop_event = threading.Event()
 
     def send(conn: socket.socket, obj: dict) -> None:
         conn.sendall((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
 
-    try:
-        while not should_stop:
-            remaining = max(0.5, idle_seconds - (time.monotonic() - last_activity))
-            ready, _, _ = select.select([server], [], [], min(5.0, remaining))
-            if not ready:
-                if time.monotonic() - last_activity >= idle_seconds:
-                    break
-                continue
-            conn, _ = server.accept()
-            last_activity = time.monotonic()
-            with conn:
+    def handle_client(conn: socket.socket) -> None:
+        with conn:
+            try:
+                raw = conn.makefile("r", encoding="utf-8").readline()
+                if not raw:
+                    return
+                req = json.loads(raw)
+                op = req.get("op")
+                if op == "ping":
+                    with state_lock:
+                        busy = state["active_jobs"] > 0
+                    send(conn, {"ok": True, "version": version, "pid": os.getpid(), "busy": busy})
+                    return
+                if op == "shutdown":
+                    send(conn, {"ok": True})
+                    stop_event.set()
+                    return
+                with state_lock:
+                    state["active_jobs"] += 1
+                    state["last_activity"] = time.monotonic()
                 try:
-                    raw = conn.makefile("r", encoding="utf-8").readline()
-                    if not raw:
-                        continue
-                    req = json.loads(raw)
-                    op = req.get("op")
-                    if op == "ping":
-                        send(conn, {"ok": True, "version": version, "pid": os.getpid()})
-                        continue
-                    if op == "shutdown":
-                        send(conn, {"ok": True})
-                        should_stop = True
-                        continue
                     emit = lambda line: send(conn, {"type": "log", "line": line})
                     with cache.lock:
                         if op == "voxcpm":
@@ -283,18 +288,47 @@ def serve(sock_path: Path, *, idle_seconds: float | None = None) -> None:
                             )
                         else:
                             raise ValueError(f"Unsupported daemon op: {op}")
-                    last_activity = time.monotonic()
                     send(conn, {"type": "done", "ok": True})
-                except Exception as exc:
-                    last_activity = time.monotonic()
-                    try:
-                        send(conn, {"type": "done", "ok": False, "error": f"{type(exc).__name__}: {exc}"})
-                    except OSError:
-                        pass
+                finally:
+                    with state_lock:
+                        state["active_jobs"] = max(0, state["active_jobs"] - 1)
+                        state["last_activity"] = time.monotonic()
+            except Exception as exc:
+                try:
+                    send(conn, {"type": "done", "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                except OSError:
+                    pass
+
+    workers: list[threading.Thread] = []
+    try:
+        while not stop_event.is_set():
+            with state_lock:
+                active_jobs = state["active_jobs"]
+                idle_for = time.monotonic() - state["last_activity"]
+            if active_jobs == 0 and idle_for >= idle_seconds:
+                break
+            wait_s = 1.0 if active_jobs > 0 else min(5.0, max(0.2, idle_seconds - idle_for))
+            ready, _, _ = select.select([server], [], [], wait_s)
+            if not ready:
+                continue
+            conn, _ = server.accept()
+            with state_lock:
+                state["last_activity"] = time.monotonic()
+            t = threading.Thread(target=handle_client, args=(conn,), daemon=True)
+            t.start()
+            workers = [w for w in workers if w.is_alive()]
+            workers.append(t)
     finally:
-        cache.clear()
+        for w in workers:
+            w.join(timeout=5.0)
+        with cache.lock:
+            cache.clear()
         server.close()
-        sock_path.unlink(missing_ok=True)
+        try:
+            if sock_path.exists() and sock_path.stat().st_ino == bound_ino:
+                sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

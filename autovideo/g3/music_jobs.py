@@ -100,12 +100,17 @@ class MusicJobs:
             conn.commit()
         return self.get(row['id'])
 
-    def update(self, identity: str, **values) -> None:
+    def update(self, identity: str, *, only_running: bool = False, skip_if_cancelling: bool = False, **values) -> None:
         allowed = {'status','stage','error_code','error_message','asset_id','runner_pid'}
         if not values or set(values)-allowed:
             raise ValueError('Unsupported music job update')
+        clauses = ['id=?']
+        if only_running:
+            clauses.append("status='RUNNING'")
+        if skip_if_cancelling:
+            clauses.append('cancel_requested=0')
         with self.connect() as conn:
-            conn.execute('UPDATE music_jobs SET '+','.join(key+'=?' for key in values)+',updated_at=? WHERE id=?',
+            conn.execute('UPDATE music_jobs SET '+','.join(key+'=?' for key in values)+',updated_at=? WHERE '+' AND '.join(clauses),
                          [*values.values(),now(),identity])
 
     def cancel(self, identity: str) -> dict:

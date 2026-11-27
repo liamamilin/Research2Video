@@ -132,7 +132,13 @@ def generate_in_process(plan_path: Path, output_dir: Path, voice: str, *, cache=
         previous_rate = rate if units(text) >= GUARD_MIN_UNITS else None
         factor = gcd(model.sample_rate, OUTPUT_RATE)
         out = resample_poly(audio, OUTPUT_RATE // factor, model.sample_rate // factor).astype(np.float32)
-        sf.write(output_dir / f'{sid}.wav', out, OUTPUT_RATE, subtype='PCM_16')
+        wav_target = output_dir / f'{sid}.wav'
+        wav_tmp = output_dir / f'.{sid}.{os.getpid()}.tmp.wav'
+        try:
+            sf.write(wav_tmp, out, OUTPUT_RATE, subtype='PCM_16')
+            os.replace(wav_tmp, wav_target)
+        finally:
+            wav_tmp.unlink(missing_ok=True)
         report.append({'id': sid, 'chapter': chapter, 'seconds': round(len(out) / OUTPUT_RATE, 3), 'units': units(text),
                        'units_per_second': round(float(rate), 2), 'attempts': tries, 'prompt': 'anchor' if prompt is anchor_prompt else 'previous',
                        'generation_seconds': round(time.monotonic() - segment_started, 3),

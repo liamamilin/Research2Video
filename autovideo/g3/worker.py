@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -17,6 +18,12 @@ from g3.config import Settings
 from g3.store import JobStore, STAGES
 
 logger = logging.getLogger(__name__)
+
+
+def _is_db_busy(exc: Exception) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and any(
+        token in str(exc).lower() for token in ("locked", "busy")
+    )
 
 
 STEP_TO_STAGE = {
@@ -80,15 +87,30 @@ class G2ProcessRunner:
                                        text=True, timeout=2, check=False)
             command = inspected.stdout.strip()
             expected = str(self.settings.g2_script.resolve())
+            tokens = command.split()
             if (inspected.returncode != 0 or expected not in command
-                    or not any(f" {mode}" in command for mode in ("all", "scene-edit", "revision", "music-revision"))):
+                    or not any(mode in tokens for mode in ("all", "scene-edit", "revision", "music-revision"))
+                    or os.getpgid(pid) != pid):
                 return False
             os.killpg(pid, signal.SIGTERM)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+                time.sleep(0.1)
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             return True
         except (OSError, subprocess.SubprocessError):
             return False
 
     def _stop_process(self, process: subprocess.Popen, grace_seconds: float = 5) -> None:
+        if process.poll() is not None:
+            return
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -100,7 +122,10 @@ class G2ProcessRunner:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            process.wait(timeout=2)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                logger.warning("Timed out waiting for killed process group %s", process.pid)
 
     def execute(self, job: dict, stop_event: threading.Event) -> None:
         job_id = job["job_id"]
@@ -170,10 +195,14 @@ class G2ProcessRunner:
         try:
             from g2.music_library import frozen_input
             frozen_input(input_path.parent, input_payload)
+        except ValueError as exc:
+            self.store.mark_failed(job_id, attempt_no, "AUDIO_MIX", "MUSIC_INPUT_INVALID", str(exc), False)
+            return
+        try:
             from g2.branding import frozen_input as frozen_brand
             frozen_brand(input_path.parent, input_payload)
         except ValueError as exc:
-            self.store.mark_failed(job_id, attempt_no, "AUDIO_MIX", "MUSIC_INPUT_INVALID", str(exc), False)
+            self.store.mark_failed(job_id, attempt_no, "PACKAGE", "BRAND_INPUT_INVALID", str(exc), False)
             return
         if input_payload.get("production_recipe") or input_payload.get("production_recipe_resolved"):
             from g2.creative_library import CreativeResourceError, prepare_request
@@ -231,6 +260,15 @@ class G2ProcessRunner:
         retryable = True
         process = None
 
+        def _best_effort_db(fn, *args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except sqlite3.OperationalError as db_exc:
+                if _is_db_busy(db_exc):
+                    logger.warning("Transient SQLite lock during %s for job %s; continuing render", fn.__name__, job_id)
+                    return None
+                raise
+
         try:
             with log_path.open("xb") as log_stream, log_path.open("rb") as progress_stream:
                 process = subprocess.Popen(
@@ -238,8 +276,8 @@ class G2ProcessRunner:
                     cwd=self.settings.project_root, env=env, stdout=log_stream,
                     stderr=subprocess.STDOUT, shell=False, start_new_session=True,
                 )
-                self.store.set_runner_pid(job_id, attempt_no, process.pid)
-                self.store.update_stage(job_id, attempt_no, active_stage, "RUNNING")
+                _best_effort_db(self.store.set_runner_pid, job_id, attempt_no, process.pid)
+                _best_effort_db(self.store.update_stage, job_id, attempt_no, active_stage, "RUNNING")
                 poll_tick = 0
                 while True:
                     check_slow = (poll_tick % 5 == 0)
@@ -247,15 +285,18 @@ class G2ProcessRunner:
                     if check_slow and not input_analysis_loaded:
                         try:
                             brief = json.loads((run_dir / "artifacts/input-brief.json").read_text())
-                            self.store.record_input_analysis(job_id, attempt_no, brief)
-                            input_analysis_loaded = True
+                            try:
+                                self.store.record_input_analysis(job_id, attempt_no, brief)
+                                input_analysis_loaded = True
+                            except sqlite3.OperationalError as db_exc:
+                                if not _is_db_busy(db_exc):
+                                    raise
                         except (OSError, ValueError, KeyError):
                             pass
-                    is_cancelled = self.store.cancel_requested(job_id) if check_slow else False
+                    is_cancelled = bool(_best_effort_db(self.store.cancel_requested, job_id)) if check_slow else False
                     is_stopping = stop_event.is_set()
                     if is_cancelled or is_stopping:
                         self._stop_process(process)
-                        process.wait()
                         if is_cancelled:
                             self.store.mark_cancelled(job_id, attempt_no)
                         else:
@@ -289,21 +330,21 @@ class G2ProcessRunner:
                                 if result == "START":
                                     explicit_stage_starts = True
                                     running_stages.add(stage)
-                                    self.store.update_stage(job_id, attempt_no, stage, "RUNNING")
+                                    _best_effort_db(self.store.update_stage, job_id, attempt_no, stage, "RUNNING")
                                 elif result in {"PASS", "SKIPPED"}:
                                     running_stages.discard(stage)
                                     stage_status = "SUCCEEDED" if result == "PASS" else "SKIPPED"
-                                    self.store.update_stage(job_id, attempt_no, stage, stage_status,
-                                                            float(elapsed) if elapsed else None)
+                                    _best_effort_db(self.store.update_stage, job_id, attempt_no, stage, stage_status,
+                                                    float(elapsed) if elapsed else None)
                                     index = STAGES.index(stage)
                                     if not explicit_stage_starts and index + 1 < len(STAGES):
                                         active_stage = STAGES[index + 1]
                                         running_stages.add(active_stage)
-                                        self.store.update_stage(job_id, attempt_no, active_stage, "RUNNING")
+                                        _best_effort_db(self.store.update_stage, job_id, attempt_no, active_stage, "RUNNING")
                                 else:
                                     running_stages.discard(stage)
                                     failed_stage = failed_stage or stage
-                                    self.store.update_stage(job_id, attempt_no, stage, "FAILED")
+                                    _best_effort_db(self.store.update_stage, job_id, attempt_no, stage, "FAILED")
                                 if failed_stage:
                                     active_stage = failed_stage
                                 elif running_stages:
@@ -315,12 +356,12 @@ class G2ProcessRunner:
                     if return_code is not None:
                         break
                     stop_event.wait(0.35)
-                self.store.set_runner_pid(job_id, attempt_no, None)
+                _best_effort_db(self.store.set_runner_pid, job_id, attempt_no, None)
                 return_code = process.poll()
         except Exception as exc:
             if process is not None and process.poll() is None:
                 self._stop_process(process)
-            self.store.set_runner_pid(job_id, attempt_no, None)
+            _best_effort_db(self.store.set_runner_pid, job_id, attempt_no, None)
             error_code = "WORKER_LAUNCH_FAILED"
             error_message = f"{type(exc).__name__}: {str(exc)[:300]}"
             return_code = -1
@@ -465,7 +506,14 @@ class G2ProcessRunner:
                                    "视频文件缺失，不能将任务标记为完成", False)
             self._write_failure_report(attempt_root, "OUTPUT_MISSING", "视频文件缺失", "QUALITY_CHECK")
             return
-        self.store.mark_completed(job_id, attempt_no, artifacts)
+        for attempt in range(5):
+            try:
+                self.store.mark_completed(job_id, attempt_no, artifacts)
+                return
+            except sqlite3.OperationalError as db_exc:
+                if not _is_db_busy(db_exc) or attempt == 4:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
 
     @staticmethod
     def _write_failure_report(attempt_root: Path, code: str, message: str, stage: str) -> None:
@@ -554,7 +602,7 @@ class SingleWorker:
                 # DB outage must neither kill the consumer nor strand RUNNING rows.
                 while True:
                     try:
-                        self.store.mark_failed(job["job_id"], job["attempt_no"], job.get("active_stage") or "PLAN",
+                        self.store.mark_failed(job["job_id"], job["attempt_no"], None,
                                                "WORKER_UNEXPECTED_ERROR", f"{type(exc).__name__}: {str(exc)[:300]}", True)
                         break
                     except Exception:

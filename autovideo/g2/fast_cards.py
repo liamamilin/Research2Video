@@ -374,10 +374,12 @@ def verify_captions(pipeline, qa: dict) -> dict:
     verify_plan(ir, plan)
     if (pipeline.ARTIFACTS / "captions.srt").read_text() != srt_text(plan["cues"]):
         raise pipeline.G2Fault("FAST_CAPTION_TEXT_MISMATCH", "字幕文件与逐字覆盖计划不一致")
-    targets = {round((row["start_ms"] + row["end_ms"]) * 30 / 2000) for row in plan["cues"]}
+    max_frame = max(0, round(ir["video"]["duration_ms"] * 30 / 1000) - 1)
+    clamp = lambda f: min(max_frame, max(0, f))  # noqa: E731
+    targets = {clamp(round((row["start_ms"] + row["end_ms"]) * 30 / 2000)) for row in plan["cues"]}
     for left, right in zip(plan["cues"], plan["cues"][1:]):
         if right["start_ms"] - left["end_ms"] >= 250:
-            targets.add(round((left["end_ms"] + right["start_ms"]) * 30 / 2000))
+            targets.add(clamp(round((left["end_ms"] + right["start_ms"]) * 30 / 2000)))
     targets = sorted(targets)
     folder = pipeline.ARTIFACTS / "fast-caption-check"
     folder.mkdir(exist_ok=False)
@@ -389,11 +391,11 @@ def verify_captions(pipeline, qa: dict) -> dict:
     ass_path = str(ass).replace("\\", "\\\\").replace(":", "\\:").replace("'", "'\\''")
     expression = "+".join(f"eq(n\\,{frame})" for frame in targets)
     pipeline._run_fixed_command("fast-caption-pixels", [pipeline.FFMPEG, "-nostdin", "-v", "error", "-y",
-        "-i", pipeline.VIDEO_PATH, "-vf", f"select={expression}", "-vsync", "0", folder / "frame-%04d.png"], pipeline.PROJECT)
+        "-i", pipeline.VIDEO_PATH, "-vf", f"select={expression}", "-vsync", "0", folder / "frame-%06d.png"], pipeline.PROJECT)
     files = sorted(folder.glob("*.png"))
     pipeline._run_fixed_command("fast-caption-reference", [pipeline.FFMPEG, "-nostdin", "-v", "error", "-y",
         "-f", "lavfi", "-i", f"color=c=0x{style.get('background', '#f3f5f1')[1:]}:s=1920x1080:r=30:d={ir['video']['duration_ms'] / 1000}",
-        "-vf", f"ass=filename='{ass_path}',select={expression}", "-vsync", "0", reference / "frame-%04d.png"], pipeline.PROJECT)
+        "-vf", f"ass=filename='{ass_path}',select={expression}", "-vsync", "0", reference / "frame-%06d.png"], pipeline.PROJECT)
     expected = sorted(reference.glob("*.png"))
     if len(files) != len(targets) or len(expected) != len(targets):
         raise pipeline.G2Fault("FAST_CAPTION_MISSING", "未提取完整字幕检查帧")

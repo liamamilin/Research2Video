@@ -42,13 +42,20 @@ def mlx_engine(voice: str, project: Path):
     return None
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def catalog(project: Path):
     runtime, model = qwen_paths(project)
-    ready = (runtime.is_file() and (model / 'config.json').is_file() and (model / 'model.safetensors').is_file()
-             and (model / 'speech_tokenizer/model.safetensors').is_file() and (model / '.ready').is_file())
+    ready = (_safe_is_file(runtime) and _safe_is_file(model / 'config.json') and _safe_is_file(model / 'model.safetensors')
+             and _safe_is_file(model / 'speech_tokenizer/model.safetensors') and _safe_is_file(model / '.ready'))
     vox_runtime, vox_model, vox_anchor = voxcpm_paths(project)
-    vox_ready = (vox_runtime.is_file() and (vox_model / 'config.json').is_file() and (vox_model / 'model.safetensors').is_file()
-                 and vox_anchor.is_file() and (vox_model / '.ready').is_file())
+    vox_ready = (_safe_is_file(vox_runtime) and _safe_is_file(vox_model / 'config.json') and _safe_is_file(vox_model / 'model.safetensors')
+                 and _safe_is_file(vox_anchor) and _safe_is_file(vox_model / '.ready'))
     return [*({'id': vid, 'label': label, 'engine': 'Kokoro', 'accent': '普通话', 'available': True} for vid,label in KOKORO_VOICES.items()),
             *({'id': vid, 'label': item[1], 'engine': 'Qwen3-TTS', 'accent': '四川口音' if vid=='qwen_eric' else '北京口音' if vid=='qwen_dylan' else '普通话', 'available': ready} for vid,item in QWEN_VOICES.items()),
             *({'id': vid, 'label': label, 'engine': 'VoxCPM2', 'accent': '普通话', 'available': vox_ready} for vid,label in VOXCPM_VOICES.items())]

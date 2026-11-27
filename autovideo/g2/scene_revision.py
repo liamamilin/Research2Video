@@ -50,6 +50,10 @@ def run_revision(p):
                 req=p.ARTIFACTS/'scene-layout-request.json';p.write_json(req,layout_request({'scenes':[{'id':old['id'],**old['props']}]}))
                 layout=json.loads(p._run_fixed_command('scene-layout',[p.NODE,LAYOUT_SCRIPT,req],p.PROJECT))
                 old['props']['layout']=layout['scenes'][0]['layout']
+                if old['props'].get('shot_plan'):
+                    from g2 import flow_layouts
+                    old['props'].pop('layout_views', None)
+                    flow_layouts.attach({'scenes': [old]}, p)
             else:
                 from g2.information_motion import validate_text_fit
                 validate_text_fit(old)
@@ -69,10 +73,16 @@ def run_revision(p):
                 t=b['trigger'];old=old_rows[t['segment_id']];new=rows[t['segment_id']]
                 t['offset_ms']=round(t['offset_ms']*(new['end_ms']-new['start_ms'])/max(1,old['end_ms']-old['start_ms']))
         board['image_assets']=[a for a in before['assets'] if a['type']=='image']
+        if before.get('presentation',{}).get('preset')=='explanation':
+            board['presentation']='explanation'
         generated=p.compile_ir(narration,board,alignment)
-        # Presentation and chapter identities stay as saved in the parent.
-        for key in ['presentation','content_structure']:
+        # Presentation, style, non-audio assets and chapter identities stay as saved in the parent.
+        for key in ['presentation','content_structure','style']:
             if key in before:generated[key]=deepcopy(before[key])
+        existing_asset_ids={a['id'] for a in generated.get('assets',[])}
+        for asset in before.get('assets',[]):
+            if asset.get('type')!='audio' and asset.get('id') not in existing_asset_ids:
+                generated.setdefault('assets',[]).append(deepcopy(asset))
         ir=generated
         ir=retime_ir(p,ir,p.OUTPUT_SPEED)
     elif saved['operation_type']=='media_revision':

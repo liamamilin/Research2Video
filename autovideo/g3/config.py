@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import shutil
@@ -36,10 +36,14 @@ def _cached_probe_draw_things() -> dict:
     return result
 
 
+def _default_data_dir() -> Path:
+    return Path(os.environ.get("AUTOVIDEO_DATA_DIR", Path(__file__).resolve().parent / "data"))
+
+
 @dataclass(frozen=True)
 class Settings:
     project_root: Path = PROJECT_ROOT
-    data_dir: Path = Path(os.environ.get("AUTOVIDEO_DATA_DIR", Path(__file__).resolve().parent / "data"))
+    data_dir: Path = field(default_factory=_default_data_dir)
     key_file: Path = PROJECT_ROOT / ".env"
     g2_python: Path = PROJECT_ROOT / "g0/.venv/bin/python"
     g2_script: Path = G2_ROOT / "run_g2.py"
