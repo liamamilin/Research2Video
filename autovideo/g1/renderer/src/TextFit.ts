@@ -1,11 +1,13 @@
 /** Fit both comparison columns from measured glyph widths, keeping all text. */
+export const SANS_FONT='"Hiragino Sans GB", "PingFang SC", sans-serif';
+export const SERIF_FONT='"Songti SC", "STSong", "Noto Serif SC", "Hiragino Sans GB", serif';
 type Side={label:string;items:string[]};
-type Measure=(text:string,size:number,weight:number)=>number;
+type Measure=(text:string,size:number,weight:number,family?:string)=>number;
 let context:CanvasRenderingContext2D|null=null;
-export const measureText:Measure=(text,size,weight)=>{
+export const measureText:Measure=(text,size,weight,family=SANS_FONT)=>{
   context??=document.createElement('canvas').getContext('2d');
   if(!context)throw new Error('Text measurement requires a canvas');
-  context.font=`${weight} ${size}px "Hiragino Sans GB", "PingFang SC", sans-serif`;
+  context.font=`${weight} ${size}px ${family}`;
   return context.measureText(text).width+(text.match(/-(?=-)/g)?.length??0)*size*.12;
 };
 export function wrapMeasured(text:string,width:number,size:number,weight:number,measure:Measure):string[] {
@@ -24,9 +26,9 @@ export function wrapMeasured(text:string,width:number,size:number,weight:number,
 }
 
 /** Favor a single line for a chart so the heading leaves room for its data. */
-export function fitHeading(text:string,width:number,preferred:number,minimum:number,measure:Measure=measureText):number {
+export function fitHeading(text:string,width:number,preferred:number,minimum:number,measure:Measure=measureText,family:string=SERIF_FONT):number {
   for(let size=preferred;size>=minimum;size--) {
-    if(measure(text,size,700)<=width)return size;
+    if(measure(text,size,700,family)<=width)return size;
   }
   return minimum;
 }

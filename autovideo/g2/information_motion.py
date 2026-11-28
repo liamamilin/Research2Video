@@ -21,6 +21,7 @@ SCHEMA = ROOT / "g2/schemas/information-motion-plan.schema.json"
 COMPONENTS = ("title_card", "concept_reveal", "comparison", "big_number", "bar_chart", "price_change")
 # source_card is not in the planner's catalog: the model never writes it. place_source_card() adds it from the request's sources.
 HIRAGINO = "/System/Library/Fonts/Hiragino Sans GB.ttc"
+SONGTI = "/System/Library/Fonts/Supplemental/Songti.ttc"
 
 #: A narration this short (about 60-120 s) is a quick news item watched on a phone: every text size is scaled up.
 #: The renderer reads the same decision from presentation.density, so text fit and drawing agree.
@@ -38,8 +39,9 @@ def scaled(size: int, large: bool) -> int:
 
 
 @lru_cache(maxsize=None)
-def _font(size: int):
-    return ImageFont.truetype(HIRAGINO, size)
+def _font(size: int, serif: bool = False):
+    path = SONGTI if serif and Path(SONGTI).is_file() else HIRAGINO
+    return ImageFont.truetype(path, size)
 
 
 class InformationFault(ValueError):
@@ -88,9 +90,9 @@ def targets(component: str, props: dict) -> list[str]:
     return ["side:left", "side:right"]
 
 
-def text_lines(text: str, size: int, width: int) -> int:
+def text_lines(text: str, size: int, width: int, serif: bool = False) -> int:
     """Count wrapped lines as the renderer lays them out: technical tokens move to the next line whole."""
-    font = _font(size)
+    font = _font(size, serif=serif)
     count, line = 1, ""
     for unit in wrap_units(text):
         for piece in [unit] if display_width(font, unit) <= width else list(unit):
@@ -143,7 +145,7 @@ def validate_text_fit(scene: dict, large: bool = False) -> None:
     elif component == "title_card" and large:
         title_size = S(66) if len(props["title"]) > 20 else S(83)
         sub_size = S(36) if len(props.get("subtitle", "")) > 65 else S(42)
-        height = text_lines(props["title"], title_size, 1450) * title_size * 1.35 + 43
+        height = text_lines(props["title"], title_size, 1450, serif=True) * title_size * 1.35 + 43
         if props.get("subtitle"):
             height += 40 + text_lines(props["subtitle"], sub_size, 1380) * sub_size * 1.65
         if height > 600:

@@ -13,9 +13,11 @@ import time
 from PIL import Image, ImageDraw, ImageFont
 
 
-def font(size: int):
-    candidates = ("/System/Library/Fonts/Hiragino Sans GB.ttc",
-                  "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+def font(size: int, serif: bool = False):
+    candidates = (("/System/Library/Fonts/Supplemental/Songti.ttc",) if serif else ()) + (
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    )
     for path in candidates:
         if Path(path).is_file():
             return ImageFont.truetype(path, size)
@@ -51,9 +53,9 @@ def lines(text: str, face, width: int) -> list[str]:
 
 
 def draw_text(draw, text: str, xy: tuple[int, int], *, width: int, size: int,
-              max_lines: int, color: str, minimum: int = 24) -> list[str]:
+              max_lines: int, color: str, minimum: int = 24, serif: bool = False) -> list[str]:
     for selected in range(size, min(size, minimum) - 1, -2):
-        face = font(selected)
+        face = font(selected, serif=serif)
         wrapped = lines(text, face, width)
         if len(wrapped) <= max_lines and all(face.getlength(line) <= width for line in wrapped):
             break
@@ -176,7 +178,7 @@ def draw_card(scene: dict, *, title: str, index: int, count: int, style: dict,
         draw_text(draw, badge["text"], (1638, 51), width=182, size=27, max_lines=1,
                   color=contrast_text(accent), minimum=14)
     draw_text(draw, scene["props"]["title"], (80, 140), width=1540, size=44,
-              max_lines=2, color=style["text"], minimum=24)
+              max_lines=2, color=style["text"], minimum=24, serif=True)
     if not header:
         draw.text((1710, 157), f"{index + 1:02d} / {count:02d}", font=font(25), fill=style["muted"])
     draw.rounded_rectangle((80, 275, 1840, 806), radius=30, fill=style["surface"])

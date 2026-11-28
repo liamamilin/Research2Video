@@ -3,7 +3,7 @@ import {ContentStyleContext, BrandHeaderContext, VisualScaleContext, type Conten
 import {DataChart} from './DataChart';
 import {ScatterChart} from './ScatterChart';
 import {VisualObject, SvgVisualObject, visualFor} from './VisualObjects';
-import {fitComparison,fitHeading,measureText} from './TextFit';
+import {fitComparison,fitHeading,measureText,SANS_FONT,SERIF_FONT} from './TextFit';
 import {fitFrame,transformFor} from './Framing';
 import {flowPresentation} from './RelationLayout';
 import {RelationIndex} from './RelationIndex';
@@ -23,7 +23,7 @@ type Segment = {id: string; text: string; start_ms: number; end_ms: number};
 type Timeline = {schema_version: string; video: {title: string; width: number; height: number; fps: number; duration_ms: number}; narration: {audio_asset_id: string; segments: Segment[]}; scenes: Scene[]; total_frames: number; audio_public_file: string; caption_cues?: Pick<Segment, 'text' | 'start_ms' | 'end_ms'>[]; presentation?: {preset: 'information_motion' | 'explanation' | 'illustrated_explainer' | CreativePreset; density?: 'large'}; content_structure?: {chapters: {id: string; title: string; narration_segment_ids: string[]}[]}};
 
 const colors = {bg: '#0B1020', panel: '#121B2E', border: '#293750', text: '#F3F6FC', muted: '#A9B7CD', cyan: '#4ED5E6', blue: '#6798FF', orange: '#FFAA55', red: '#FF6175', green: '#64D8A5'};
-const font = '"Hiragino Sans GB", "PingFang SC", sans-serif';
+const font = SANS_FONT;
 
 const activeBeats = (scene: Scene, frame: number) => scene.beats.filter((b) => frame >= b.frame);
 const has = (beats: Beat[], action: string, target?: string) => beats.some((b) => b.action === action && (target === undefined || b.target_id === target));
@@ -265,23 +265,61 @@ function LegacyVideo({ir, sceneBackdrops = {}, badge}: {ir: Timeline; sceneBackd
 // A separate presentation for the same validated, registered content components.
 const paper = {bg:'#F7F8F5', ink:'#202D28', muted:'#69756E', green:'#17784B', line:'#E1E8E1'};
 const defaultPaper = paper;
+const darkPaper = {bg:'#161513', bgImage:'radial-gradient(ellipse 75% 65% at 50% 42%, #26231F 0%, #171614 65%, #11100E 100%)', surface:'rgba(246,243,237,0.038)', activeSurface:'rgba(246,243,237,0.09)', ink:'#F6F3ED', muted:'#A8A49C', green:'#E85D4A', line:'rgba(246,243,237,0.10)'};
+const CHAPTER_ACCENTS = [
+  {light:'#AD3523', soft:'#F4EAE5', dark:'#E85D4A', darkSoft:'rgba(246,243,237,0.09)'},
+  {light:'#9B650C', soft:'#F6EFE2', dark:'#E5B25D', darkSoft:'rgba(246,243,237,0.09)'},
+  {light:'#2F5D73', soft:'#EBF1F4', dark:'#74B0CC', darkSoft:'rgba(246,243,237,0.09)'},
+  {light:'#346252', soft:'#EAF1EE', dark:'#6DC2A4', darkSoft:'rgba(246,243,237,0.09)'},
+];
+const LIGHT_LOCKED_COMPONENTS = new Set(['object_showcase','material_collage','data_chart','scatter_chart','code_demo','flow_diagram']);
+const DARK_ELIGIBLE_COMPONENTS = new Set(['title_card','concept_reveal','big_number','comparison']);
+function isDarkScene(scene: Scene, ir: Timeline, sceneIndex?: number): boolean {
+  if (LIGHT_LOCKED_COMPONENTS.has(scene.component)) return false;
+  if (scene.component === 'title_card') return true;
+  if (!DARK_ELIGIBLE_COMPONENTS.has(scene.component)) return false;
+  const role = scene.props?.story?.role;
+  const hasRecap = Boolean(scene.props?.story?.recap?.length);
+  const wantsDark = hasRecap || role === 'recap' || role === 'question' || role === 'result';
+  if (!wantsDark) return false;
+  if (hasRecap || role === 'recap') return true;
+  // Prevent back-to-back dark slides unless explicitly title/recap.
+  const idx = sceneIndex ?? ir.scenes.indexOf(scene);
+  if (idx > 0) {
+    const prev = ir.scenes[idx - 1];
+    if (prev && !LIGHT_LOCKED_COMPONENTS.has(prev.component)) {
+      const prevRole = prev.props?.story?.role;
+      const prevDark = prev.component === 'title_card' || Boolean(prev.props?.story?.recap?.length) || prevRole === 'recap' || prevRole === 'question' || (prevRole === 'result' && DARK_ELIGIBLE_COMPONENTS.has(prev.component));
+      if (prevDark) return false;
+    }
+  }
+  return true;
+}
 const ease = (value: number) => 1-Math.pow(1-Math.max(0, Math.min(1, value)), 3);
 function InformationVideo({ir, badge, sceneOverride, frameOverride, stageOnly=false, hideStage=false}:
   {ir: Timeline; badge?: Badge; sceneOverride?:Scene; frameOverride?:number; stageOnly?:boolean; hideStage?:boolean}) {
   const contentStyle = React.useContext(ContentStyleContext);
   const brandHeader = React.useContext(BrandHeaderContext);
   const visualScale = React.useContext(VisualScaleContext);
-  const paper = contentStyle ? {bg:contentStyle.background, ink:contentStyle.text, muted:contentStyle.muted,
+  const lightPaper = contentStyle ? {bg:contentStyle.background, ink:contentStyle.text, muted:contentStyle.muted,
     green:contentStyle.accent, line:contentStyle.line} : defaultPaper;
   const currentFrame = useCurrentFrame(), frame=frameOverride??currentFrame;
   const sceneIndex = sceneOverride?ir.scenes.indexOf(sceneOverride):Math.max(0, ir.scenes.findIndex((s) => frame >= s.start_frame && frame < s.end_frame));
   const scene = sceneOverride??ir.scenes[sceneIndex], p = scene.props;
+  const chapters = ir.content_structure?.chapters || [];
+  const chapterIndex = chapters.findIndex((c) => c.narration_segment_ids.includes(scene.narration_segment_ids[0]));
+  const isDark = !stageOnly && isDarkScene(scene, ir, sceneIndex);
+  const chapterAccent = chapters.length >= 2 && chapterIndex >= 0 ? CHAPTER_ACCENTS[chapterIndex % CHAPTER_ACCENTS.length] : null;
+  const primaryLight = contentStyle ? lightPaper.green : (chapterAccent ? chapterAccent.light : lightPaper.green);
+  const chapterLight = chapterIndex === 0 ? primaryLight : (chapterAccent ? chapterAccent.light : primaryLight);
+  const paper = isDark
+    ? {...darkPaper, green: chapterAccent ? chapterAccent.dark : darkPaper.green}
+    : {...lightPaper, green: chapterLight};
+  const softTint = isDark ? (chapterAccent?.darkSoft ?? 'rgba(227,106,86,0.14)') : (chapterIndex === 0 && contentStyle ? contentStyle.soft : (chapterAccent?.soft ?? '#F2E8E1'));
   // Short videos (presentation.density 'large') scale every text size by 1.3; g2/information_motion.py::scaled() mirrors this for text fit.
   const large = ir.presentation?.density === 'large';
   const S = (size: number) => large ? Math.round(size * 1.3) : size;
   const caption = (ir.caption_cues ?? ir.narration.segments).find((s) => frame >= Math.floor((s.start_ms*30+500)/1000) && frame < Math.floor((s.end_ms*30+500)/1000));
-  const chapters = ir.content_structure?.chapters || [];
-  const chapterIndex = chapters.findIndex((c) => c.narration_segment_ids.includes(scene.narration_segment_ids[0]));
   const reveals = scene.beats.filter((b) => b.action === 'reveal');
   const shown = reveals.filter((b) => b.frame <= frame);
   const latest = shown[shown.length-1]?.target_id;
@@ -297,7 +335,9 @@ function InformationVideo({ir, badge, sceneOverride, frameOverride, stageOnly=fa
   // 'pretty' keeps a line from ending on a single orphaned character ("美" / "分"). 'balance' was tried for headings and
   // split phrases worse ("账" / "从 10 美元…"), because Chinese text has no word gaps to balance on.
   const textStyle = {overflowWrap:'anywhere', whiteSpace:'normal', wordBreak:'normal', textWrap:'pretty'} as React.CSSProperties;
-  const panelStyle: React.CSSProperties = {background:contentStyle?.surface??'#FFFFFF', border:`1px solid ${paper.line}`, borderRadius:22, boxShadow:'0 12px 32px rgba(26,50,35,.045)', boxSizing:'border-box'};
+  const panelStyle: React.CSSProperties = isDark
+    ? {background:darkPaper.surface, border:`1px solid ${darkPaper.line}`, borderRadius:22, boxShadow:'0 16px 36px rgba(0,0,0,.28)', boxSizing:'border-box'}
+    : {background:contentStyle?.surface??'#FFFFFF', border:`1px solid ${paper.line}`, borderRadius:22, boxShadow:'0 12px 32px rgba(26,50,35,.045)', boxSizing:'border-box'};
   const chartLike = scene.component === 'comparison' || scene.component === 'bar_chart';
   const originalHeading = chartLike ? scene.purpose : p.title;
   const chartHeading = scene.component === 'bar_chart' || scene.component === 'data_chart';
@@ -305,24 +345,24 @@ function InformationVideo({ir, badge, sceneOverride, frameOverride, stageOnly=fa
     if (!chartHeading) return [originalHeading, ''];
     const split = originalHeading.lastIndexOf(' · ');
     const main = split > 0 ? originalHeading.slice(0, split) : originalHeading;
-    if (split <= 0 || measureText(main, 46, 700) > 1600) return [originalHeading, ''];
+    if (split <= 0 || measureText(main, 46, 700, SERIF_FONT) > 1600) return [originalHeading, ''];
     const detail = originalHeading.slice(split + 3);
     // The bars already repeat their explicit unit next to each value.
     return [main, scene.component === 'bar_chart' && detail === p.unit ? '' : detail];
   }, [chartHeading, originalHeading, p.unit, scene.component]);
-  const headingSize = React.useMemo(()=>chartHeading ? fitHeading(heading,1600,64,46) : undefined,[chartHeading,heading]);
+  const headingSize = React.useMemo(()=>chartHeading ? fitHeading(heading,1600,64,46,measureText,SERIF_FONT) : undefined,[chartHeading,heading]);
   const materialScene = ['object_showcase','material_collage'].includes(scene.component);
   const previous=scene.previous_scene;
   const recapSources=(p.story?.recap??[]).map((id:string)=>ir.scenes.find(s=>s.id===id)).filter(Boolean) as Scene[];
   const sameHeading=!!previous?.props.scene_flow && (chartLike?previous.purpose:previous.props.title)===originalHeading;
   const headingMotion=chartHeading||carriesPicture(scene)||sameHeading?{}:scene.component==='comparison' && p.visuals?.length
     ? {opacity:ease((frame-scene.start_frame)/16)} : motion(scene.component === 'comparison' ? 'side:left' : scene.component === 'flow_diagram'||materialScene ? 'scene' : 'title');
-  return <AbsoluteFill style={{background:stageOnly?'transparent':paper.bg, color:paper.ink, fontFamily:font, backgroundImage:stageOnly||contentStyle?undefined:'radial-gradient(#DDE5DB .8px, transparent .8px)', backgroundSize:'26px 26px'}}>
+  return <AbsoluteFill style={{background:stageOnly?'transparent':paper.bg, color:paper.ink, fontFamily:font, backgroundImage:stageOnly?undefined:isDark?darkPaper.bgImage:contentStyle?undefined:'radial-gradient(#DDE5DB .8px, transparent .8px)', backgroundSize:isDark?undefined:'26px 26px'}}>
     {!stageOnly&&<>{brandHeader ? <div data-brand-header="content" style={{position:'absolute',left:brandHeader.left,top:brandHeader.top,width:1920-brandHeader.left-brandHeader.right-brandHeader.width-brandHeader.gap,height:brandHeader.height,overflow:'hidden'}}>
-      <div style={{position:'absolute',top:10,left:0,right:0,height:34,color:paper.muted,fontSize:24,lineHeight:'34px',overflow:'hidden',whiteSpace:'nowrap',textOverflow:'ellipsis'}}>{scene.props.story?.entities?.length ? <StoryObjects scene={scene} inline/> : badge?.text||ir.video.title}</div>
-      <div style={{position:'absolute',top:46,left:0,right:0,fontSize:18,lineHeight:'24px',color:paper.muted,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>{chapterIndex >= 0 && chapters.length > 1 ? chapters[chapterIndex].title : null}</div>
-    </div> : <><CornerBadge badge={badge}/><StoryObjects scene={scene}/><div style={{position:'absolute', right:140, top:72, color:paper.muted, fontSize:22}}>{chapterIndex >= 0 && chapters.length > 1 ? <Tech text={chapters[chapterIndex].title}/> : null}</div></>}
-    {scene.component!=='title_card'&&<div style={{position:'absolute',left:140,top:162,width:1640,fontSize:headingSize??(scene.image_reading?(heading.length>24?40:54):materialScene&&heading.length>40?40:large ? (heading.length > 22 ? S(46) : S(55)) : heading.length > 24 ? 54 : 64),fontWeight:700,lineHeight:chartHeading?1.16:1.3,...textStyle,...(chartHeading?{textWrap:'balance'}:{}),...headingMotion}}><Tech text={heading}/>{chartSubhead&&<div style={{fontSize:30,fontWeight:500,color:paper.muted,marginTop:6}}><Tech text={chartSubhead}/></div>}</div>}</>}
+      <div style={{position:'absolute',top:20,left:0,right:0,fontSize:21,lineHeight:'28px',color:paper.muted,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>{chapterIndex >= 0 && chapters.length > 1 ? <><span style={{color:paper.green,fontWeight:700,marginRight:10}}>{String(chapterIndex+1).padStart(2,'0')} ·</span>{chapters[chapterIndex].title}</> : (badge?.text||ir.video.title)}</div>
+      <div style={{position:'absolute',top:56,left:0,width:40,height:2,borderRadius:1,background:paper.green,opacity:0.78}}/>
+    </div> : <><CornerBadge badge={badge} dark={isDark}/><div style={{position:'absolute', right:140, top:72, color:paper.muted, fontSize:22}}>{chapterIndex >= 0 && chapters.length > 1 ? <Tech text={chapters[chapterIndex].title}/> : null}</div></>}
+    {scene.component!=='title_card'&&<div style={{position:'absolute',left:140,top:148,width:1640,fontFamily:SERIF_FONT,fontSize:headingSize??(scene.image_reading?(heading.length>24?40:54):materialScene&&heading.length>40?40:large ? (heading.length > 22 ? S(46) : S(55)) : heading.length > 24 ? 54 : 64),fontWeight:700,lineHeight:chartHeading?1.16:1.3,...textStyle,...(chartHeading?{textWrap:'balance'}:{}),...headingMotion}}><Tech text={heading}/>{chartSubhead&&<div style={{fontFamily:SANS_FONT,fontSize:30,fontWeight:500,color:paper.muted,marginTop:6}}><Tech text={chartSubhead}/></div>}</div>}</>}
     <div style={{position:'absolute',inset:0,display:hideStage?'none':undefined}}>
     {recapSources.length ? <div data-story-recap={scene.id} style={{position:'absolute',left:140,top:300,width:1640,height:560,display:'flex',justifyContent:'center',gap:40,alignItems:'center'}}>
       {recapSources.map((source,i)=>{
@@ -337,18 +377,18 @@ function InformationVideo({ir, badge, sceneOverride, frameOverride, stageOnly=fa
               <VisualScaleContext.Provider value={visualScale*scale}><InformationVideo ir={ir} sceneOverride={source} frameOverride={source.end_frame-1} stageOnly/></VisualScaleContext.Provider>
             </div>
           </div>
-          <div style={{fontSize:takeaway.length>45?26:30,fontWeight:650,color,lineHeight:1.4,marginTop:18,...textStyle}}><Tech text={takeaway}/></div>
+          <div style={{fontFamily:SERIF_FONT,fontSize:takeaway.length>45?26:30,fontWeight:650,color,lineHeight:1.4,marginTop:18,...textStyle}}><Tech text={takeaway}/></div>
           {!!identities.length&&<div style={{display:'flex',gap:20,fontSize:24,lineHeight:1.4,marginTop:7}}>{identities.map((entity:any)=><span key={entity.id} style={{color:entity.color}}>{entity.name}</span>)}</div>}
         </div>;
       })}
     </div> : scene.component === 'title_card' ? <div style={{position:'absolute',left:180,top:285,width:1520}}>
-      <div style={{...motion('title'), ...textStyle, fontSize:large ? (p.title.length > 20 ? S(66) : S(83)) : p.title.length > 30 ? 76 : 92, lineHeight:1.35,fontWeight:700,letterSpacing:-1,maxWidth:1450}}><Tech text={p.title}/></div>
+      <div style={{...motion('title'), ...textStyle, fontFamily:SERIF_FONT, fontSize:large ? (p.title.length > 20 ? S(66) : S(83)) : p.title.length > 30 ? 76 : 92, lineHeight:1.35,fontWeight:700,letterSpacing:-1,maxWidth:1450}}><Tech text={p.title}/></div>
       <div style={{...motion('title'),width:84,height:5,background:paper.green,marginTop:38,borderRadius:3}}/>
       {p.subtitle && <div style={{...motion('subtitle'),...textStyle,maxWidth:1380,marginTop:40,fontSize:p.subtitle.length > 65 ? S(36) : S(42),lineHeight:1.65,color:paper.muted}}><Tech text={p.subtitle}/></div>}
     </div> : <>
       {materialScene && <DirectedMaterials scene={scene} frame={frame}/>}
       {scene.component === 'code_demo' && <CodeDemo scene={scene} frame={frame}/>}
-      {scene.component === 'concept_reveal' && <div style={{position:'absolute',left:140,top:p.lines.length === 4 ? 330 : 360,width:1640,display:'grid',gridTemplateColumns:`repeat(${p.lines.length === 4 ? 2 : p.lines.length}, 1fr)`,gap:28}}>
+      {scene.component === 'concept_reveal' && <div style={{position:'absolute',left:140,top:p.lines.length === 4 ? 295 : 320,width:1640,display:'grid',gridTemplateColumns:`repeat(${p.lines.length === 4 ? 2 : p.lines.length}, 1fr)`,gap:28}}>
         {p.lines.map((line: string,i: number) => {
           const match = line.match(/^([^：:]{1,16})[：:]\s*([\s\S]+)$/);
           const label = match ? match[1] : line, body = match ? match[2] : '';
@@ -356,27 +396,34 @@ function InformationVideo({ir, badge, sceneOverride, frameOverride, stageOnly=fa
           const labelStyle={...textStyle,fontWeight:650,fontSize:S(compact || label.length > 10 ? 36 : 42),lineHeight:1.4};
           // Establish the objects before the narration reaches their details.
           // Spoken cues still reveal the body and select the active card.
-          return <div key={i} style={{...panelStyle,opacity:ease((frame-scene.start_frame)/12),height:compact ? 250 : 440,padding:compact ? '25px 34px' : '34px 36px',borderTop:`3px solid ${active ? objectColor(scene,target,paper.green) : paper.line}`}}>
-            {icon ? compact ? <div style={{display:'flex',alignItems:'center',gap:18}}><VisualObject scene={scene} target={target} frame={frame} size={52} color={objectColor(scene,target)}/><div style={{...labelStyle,flex:1}}><Tech text={label}/></div></div> : <><div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:22}}><VisualObject scene={scene} target={target} frame={frame} size={64} color={objectColor(scene,target)}/><span style={{fontSize:20,color:paper.muted}}>{String(i+1).padStart(2,'0')}</span></div><div style={labelStyle}><Tech text={label}/></div></> : <><div style={{fontSize:22,color:paper.green,fontWeight:600,letterSpacing:2,marginBottom:compact ? 10 : 29}}>{String(i+1).padStart(2,'0')}</div><div style={labelStyle}><Tech text={label}/></div></>}
+          const cardAccent = active ? paper.green : (isDark ? '#A8A49C' : '#7A7974');
+          const cardBg = isDark ? (active ? darkPaper.activeSurface : darkPaper.surface) : panelStyle.background;
+          return <div key={i} style={{...panelStyle,position:'relative',overflow:'hidden',background:cardBg,opacity:ease((frame-scene.start_frame)/12),height:compact ? 240 : 400,padding:compact ? '26px 34px' : '34px 36px',border:`1px solid ${active ? (isDark?'rgba(246,243,237,0.22)':paper.line) : paper.line}`,boxShadow:active?(isDark?'0 18px 40px rgba(0,0,0,.38)':'0 14px 34px rgba(25,27,26,.07)'):panelStyle.boxShadow}}>
+            {active && <div style={{position:'absolute',left:0,right:0,top:0,height:3,background:paper.green}}/>}
+            {icon ? compact ? <div style={{display:'flex',alignItems:'center',gap:18}}><VisualObject scene={scene} target={target} frame={frame} size={52} color={cardAccent}/><div style={{...labelStyle,flex:1}}><Tech text={label}/></div></div> : <><div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:22}}><VisualObject scene={scene} target={target} frame={frame} size={64} color={cardAccent}/><span style={{fontSize:20,color:paper.muted}}>{String(i+1).padStart(2,'0')}</span></div><div style={labelStyle}><Tech text={label}/></div></> : <><div style={{fontSize:22,color:active?paper.green:paper.muted,fontWeight:600,letterSpacing:2,marginBottom:compact ? 10 : 29}}>{String(i+1).padStart(2,'0')}</div><div style={labelStyle}><Tech text={label}/></div></>}
             {body && <div style={{...textStyle,...motion(target),color:paper.muted,fontSize:S(compact ? 28 : p.lines.length === 3 ? 30 : 34),lineHeight:compact ? 1.5 : 1.6,marginTop:compact ? 10 : 22}}><Tech text={body}/></div>}
           </div>;
         })}
       </div>}
-      {scene.component === 'comparison' && <div style={{position:'absolute',left:140,top:330,width:1640,display:'grid',gridTemplateColumns:'1fr 1fr',gap:44}}>
+      {scene.component === 'comparison' && (() => { const fit=comparisonFit!; const cardHeight=Math.min(fit.height, Math.max(350, Math.ceil(Math.max(fit.sides.left.height, fit.sides.right.height))+48)); const compTop=295+Math.round((520-cardHeight)*0.32); return <div style={{position:'absolute',left:140,top:compTop,width:1640,display:'grid',gridTemplateColumns:'1fr 1fr',gap:44}}>
         {(['left','right'] as const).map((side) => {
-          const fit=comparisonFit!, fitted=fit.sides[side],color=objectColor(scene,`side:${side}`,side==='right'?paper.green:paper.muted);
+          const fitted=fit.sides[side];
           const hasFocus=Boolean(comparison?.target);
           const active=comparison?.target===`side:${side}`;
           const inactive=hasFocus && !active;
           const baseMotion=motion(`side:${side}`);
-          const panelOpacity=(typeof baseMotion.opacity==='number'?baseMotion.opacity:1)*(inactive?0.56:1);
+          const panelOpacity=(typeof baseMotion.opacity==='number'?baseMotion.opacity:1)*(inactive?0.54:1);
           const panelTransform=active?'scale(1.012)':baseMotion.transform;
-          return <div key={side} style={{...panelStyle,...baseMotion,opacity:panelOpacity,transform:panelTransform,height:fit.height,padding:fit.padding,boxSizing:'border-box',background:active?(p.story?`${color}16`:'#EDF6EF'):inactive?'#FFFFFF':(p.story?`${color}0A`:side==='right'?'#EDF6EF':'#FFFFFF'),borderTop:`${active?5:2}px solid ${active?color:paper.line}`,boxShadow:active?'0 18px 40px rgba(26,50,35,.10)':panelStyle.boxShadow}}>
-            <div style={{display:'flex',alignItems:'center',gap:20,height:fitted.headerHeight,marginBottom:fit.headerGap}}><VisualObject scene={scene} target={`side:${side}`} frame={frame} size={fit.icon} color={p.story?color:paper.green}/><div style={{...textStyle,flex:1,minWidth:0,color,fontSize:fit.label,lineHeight:fit.lineHeight,fontWeight:650}}>{fitted.labels.map((line:string,i:number)=><div key={i}><Tech text={line}/></div>)}</div></div>
+          const iconColor = active ? paper.green : (isDark ? '#A8A49C' : (side==='right' && !hasFocus ? paper.green : '#7A7974'));
+          const labelColor = isDark ? (active ? '#F6F3ED' : '#C2BDB4') : (active ? paper.green : (side==='right' && !hasFocus ? paper.ink : '#4E4D49'));
+          const sideBg = isDark ? (active ? darkPaper.activeSurface : darkPaper.surface) : (active ? softTint : (!hasFocus && side==='right' ? softTint : '#FFFFFF'));
+          return <div key={side} style={{...panelStyle,...baseMotion,position:'relative',overflow:'hidden',opacity:panelOpacity,transform:panelTransform,height:cardHeight,padding:fit.padding,boxSizing:'border-box',background:sideBg,border:`1px solid ${active?(isDark?'rgba(246,243,237,0.22)':paper.line):paper.line}`,boxShadow:active?(isDark?'0 18px 42px rgba(0,0,0,.40)':'0 16px 36px rgba(25,27,26,.08)'):panelStyle.boxShadow}}>
+            {active && <div style={{position:'absolute',left:0,right:0,top:0,height:3,background:paper.green}}/>}
+            <div style={{display:'flex',alignItems:'center',gap:20,height:fitted.headerHeight,marginBottom:fit.headerGap}}><VisualObject scene={scene} target={`side:${side}`} frame={frame} size={fit.icon} color={iconColor}/><div style={{...textStyle,flex:1,minWidth:0,color:labelColor,fontSize:fit.label,lineHeight:fit.lineHeight,fontWeight:650}}>{fitted.labels.map((line:string,i:number)=><div key={i}><Tech text={line}/></div>)}</div></div>
             <div data-comparison-fits={fit.fits} style={{display:'flex',flexDirection:'column',gap:fit.gap}}>{fitted.items.map((lines:string[],i:number)=><div key={i} style={{display:'flex',gap:15,fontSize:fit.body,lineHeight:fit.lineHeight}}><span style={{color:paper.green,width:15,flex:'none'}}>·</span><div style={{...textStyle,minWidth:0}}>{lines.map((line:string,j:number)=><div key={j} style={{whiteSpace:'nowrap'}}><Tech text={line}/></div>)}</div></div>)}</div>
           </div>;
         })}
-      </div>}
+      </div>; })()}
       {scene.component === 'flow_diagram' && <ObjectFlow scene={scene} frame={frame}/>}
       {scene.component === 'scatter_chart' && <ScatterChart scene={scene} frame={frame}/>}
       {scene.component === 'data_chart' && <DataChart scene={scene} frame={frame}/>}
@@ -466,7 +513,8 @@ function InformationVideo({ir, badge, sceneOverride, frameOverride, stageOnly=fa
       })()}
     </>}
     </div>
-    {!stageOnly&&<><div style={{position:'absolute',bottom:60,left:120,right:120,display:'flex',justifyContent:'center',alignItems:'flex-end',minHeight:80}}>{caption && <div style={{maxWidth:1560,padding:'14px 28px',boxSizing:'border-box',background:'#29392F',color:'#FFFFFF',borderRadius:14,fontSize:large ? (caption.text.length > 32 ? 36 : 44) : caption.text.length > 32 ? 30 : 38,lineHeight:1.45,textAlign:'center',...textStyle}}><Tech text={caption.text}/></div>}</div>
+    {!stageOnly&&scene.component==='concept_reveal'&&(()=>{const anchor=(p.takeaway||(scene.purpose!==heading?scene.purpose:''))?.trim();const safeCaption=!caption||caption.text.length<=48;if(!anchor||anchor===heading||anchor.length>28||!safeCaption)return null;const showAt=scene.start_frame+Math.round((scene.end_frame-scene.start_frame)*0.45);const a=ease((frame-showAt)/16);if(a<=0.01)return null;return <div style={{position:'absolute',left:140,right:140,top:836,textAlign:'center',fontFamily:SERIF_FONT,fontSize:28,fontWeight:600,lineHeight:1.3,color:isDark?paper.green:paper.muted,opacity:a,transform:`translateY(${(1-a)*8}px)`,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}><Tech text={anchor}/></div>;})()}
+    {!stageOnly&&<><div style={{position:'absolute',bottom:60,left:120,right:120,display:'flex',justifyContent:'center',alignItems:'flex-end',minHeight:80}}>{caption && <div style={{maxWidth:1560,padding:'13px 26px',boxSizing:'border-box',background:isDark?'rgba(12,11,10,0.88)':'rgba(28,27,25,0.86)',border:isDark?'1px solid rgba(246,243,237,0.15)':undefined,boxShadow:isDark?'0 12px 30px rgba(0,0,0,0.46)':'0 8px 20px rgba(25,27,26,0.12)',color:'#F6F3ED',borderRadius:14,fontSize:large ? (caption.text.length > 32 ? 36 : 44) : caption.text.length > 32 ? 30 : 38,lineHeight:1.45,textAlign:'center',...textStyle}}><Tech text={caption.text}/></div>}</div>
     <div style={{position:'absolute',left:0,bottom:0,height:4,width:`${100*(frame+1)/ir.total_frames}%`,background:paper.green}}/>
     <Audio src={staticFile(ir.audio_public_file)}/></>}
   </AbsoluteFill>;
@@ -483,6 +531,12 @@ function ExplanationVideo({ir, badge}: {ir: Timeline; badge?: Badge}) {
   }
   const transition=transitionAt(scene,frame),previous=scene.previous_scene;
   if(!transition.active||!previous)return <InformationVideo ir={linked} badge={badge}/>;
+  if (isDarkScene(previous, linked) !== isDarkScene(scene, linked)) {
+    return <AbsoluteFill>
+      <AbsoluteFill style={{opacity:1-transition.progress}}><InformationVideo ir={linked} badge={badge} sceneOverride={previous} frameOverride={previous.end_frame-1}/></AbsoluteFill>
+      <AbsoluteFill style={{opacity:transition.progress}}><InformationVideo ir={linked} badge={badge} sceneOverride={scene} frameOverride={frame}/></AbsoluteFill>
+    </AbsoluteFill>;
+  }
   // Only the picture area dissolves. There is one uninterrupted audio track,
   // caption layer and header; scene timing and chapter boundaries stay intact.
   return <AbsoluteFill>
