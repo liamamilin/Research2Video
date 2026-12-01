@@ -150,7 +150,6 @@ productions:
   ai_media_business_digest: ai_business
   ai_media_deep_dive: ai_deep
   ai_science_updates_each: ai_science
-  hot_trends_each: hot_trends
   hot_trends_daily: hot_trends
 single_question:
 - ai_arena

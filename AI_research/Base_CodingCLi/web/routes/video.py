@@ -5,12 +5,14 @@ See spec/video-scripts.md and, for styles and restyling, spec/video-adaptation.m
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 from typing import Literal, Optional
 
 from fastapi import Query, APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.video import columns as video_columns
@@ -606,8 +608,7 @@ def create_script(body: ScriptCreateIn, request: Request, user=Depends(require_e
     return _script_summary(script)
 
 
-@router.get("/scripts")
-def list_scripts(limit: int = 100000, archived: bool = False, user=Depends(require_viewer), compact: bool = False) -> list[dict]:
+def list_scripts(limit: int = 100000, archived: bool = False, user=None, compact: bool = False) -> list[dict]:
     from web.services import distributions, read_cache
 
     paths = get_settings().paths
@@ -636,6 +637,38 @@ def list_scripts(limit: int = 100000, archived: bool = False, user=Depends(requi
         return rows
 
     return read_cache.cached("video_scripts", key, 15.0, _compute)
+
+
+@router.get("/scripts")
+def list_scripts_http(
+    request: Request,
+    limit: int = 100000,
+    archived: bool = False,
+    user=Depends(require_viewer),
+    compact: bool = False,
+) -> Response:
+    """Serve pre-serialized (and pre-gzipped) script lists from the worker pool so large responses never block the event loop."""
+    from web.list_compression import accepts_gzip
+    from web.services import read_cache
+
+    paths = get_settings().paths
+    clamped = min(max(limit, 1), 100000)
+    key = (clamped, archived, compact, paths.config_dir, paths.jobs_dir, read_cache.state_revision(paths.state_dir))
+
+    def _encode() -> tuple[bytes, bytes]:
+        rows = list_scripts(limit=clamped, archived=archived, user=user, compact=compact)
+        raw = json.dumps(jsonable_encoder(rows), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        gz = gzip.compress(raw, compresslevel=3) if len(raw) >= 1024 else b""
+        return raw, gz
+
+    raw, gz = read_cache.cached("video_scripts_http", key, 15.0, _encode)
+    if gz and "range" not in request.headers and accepts_gzip(request.headers.get("accept-encoding", "")):
+        return Response(
+            content=gz,
+            media_type="application/json",
+            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+        )
+    return Response(content=raw, media_type="application/json", headers={"Vary": "Accept-Encoding"})
 
 
 class ArchiveIn(BaseModel):

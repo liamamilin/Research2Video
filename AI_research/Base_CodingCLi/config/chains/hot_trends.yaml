@@ -2,7 +2,6 @@ key: hot_trends
 name: 每日重要热点
 job: chains/hot_trends
 outputs:
-- hot_trends_each
 - hot_trends_daily
 owned:
 - jobs/chains/hot_trends.yaml

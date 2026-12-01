@@ -1,0 +1,21 @@
+name: 每日重要热点 · 深度研究（v2）
+description: "v2 四步深度研究：消费 chains/hot_trends 上游候选 → 无预算一手深挖 1200s → 独立洁净审稿 → 1 轮作者独立复核与单位验算。"
+domain: 每日重要热点深度研究
+topic: |
+  跨领域重要热点深度研究（宏观经济、财经商业、科技产业、供应链与民生消费机制）。
+  严格排除红线：敏感时政与军事冲突、明星娱乐八卦、饭圈与体育口水战。
+enabled: true
+research_mode: deep_research_v1
+upstream_scan_job: chains/hot_trends
+collection_days: 7
+language: zh
+schedule:
+  type: manual
+runtime:
+  timeout_seconds: 7200
+  v2_scan_timeout_seconds: 900
+  v2_deep_timeout_seconds: 1200
+  v2_review_timeout_seconds: 900
+  skip_if_running: true
+prompt: "v2 deep_research_v1 四步深度研究（由 core/research_v2.py 执行）"
+output: output/chains/hot_trends_deep/{date}.md

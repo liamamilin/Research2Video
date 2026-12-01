@@ -13,6 +13,7 @@ export const CREATION_STATEMENT_OPTIONS: { id: number; label: string }[] = [
   { id: 0, label: "不标注" },
   { id: 1, label: "包含 AI 生成内容" },
   { id: 3, label: "内容含营销信息" },
+  { id: 4, label: "个人观点，仅供参考" },
 ];
 export type DeclarationVerification = { requested: number; actual: number | null; status: "confirmed" | "mismatch" | "unverified" | "not_requested"; error?: string };
 export type PlatformSettings = { auto_upload: boolean; sync_comments: boolean; tid: number; auto_since?: number; creation_statement?: number; first_comment?: FirstComment; publish_window?: PublishWindow; restricted_comment?: FirstComment };

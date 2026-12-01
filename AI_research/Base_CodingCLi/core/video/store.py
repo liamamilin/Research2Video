@@ -41,9 +41,13 @@ STALE_AFTER_SECONDS = 120
 _DB_PATH_OVERRIDE: Optional[str] = None
 _lock = threading.Lock()
 _write_seq = 0
+_version_seq = 0
 _cv_lock = threading.Lock()
 _cv_revision: Optional[tuple] = None
 _cv_rows: dict[str, dict] = {}
+_own_disk_sig: Optional[tuple] = None
+_heartbeat_disk_sig: Optional[tuple] = None
+_last_visible_sig: Optional[tuple] = None
 
 _SCRIPT_JSON = ("topic", "content_context")
 _VERSION_JSON = ("sections", "length_check", "meta")
@@ -62,16 +66,42 @@ def _stat_sig(path: str) -> tuple[int, int]:
         return (0, 0)
 
 
+def _disk_sig(path: str) -> tuple[tuple[int, int], tuple[int, int]]:
+    return (_stat_sig(path), _stat_sig(path + "-wal"))
+
+
 def db_revision() -> tuple:
-    """Fast (~0.01 ms) write/file revision that invalidates on both in-process and external DB writes."""
+    """Fast (~0.01 ms) write/file revision that invalidates on real in-process and external DB writes."""
+    global _last_visible_sig
     path = db_path()
-    return (path, _write_seq, _stat_sig(path), _stat_sig(path + "-wal"))
+    sig = _disk_sig(path)
+    with _cv_lock:
+        if _heartbeat_disk_sig == (path, sig) and _last_visible_sig is not None:
+            effective = _last_visible_sig
+        else:
+            effective = sig
+            _last_visible_sig = sig
+        return (path, _write_seq, effective[0], effective[1])
+
+
+def _versions_revision() -> tuple:
+    """Revision token for script_versions cache: stays warm across heartbeats and render-only writes."""
+    path = db_path()
+    sig = _disk_sig(path)
+    with _cv_lock:
+        external_sig = None if _own_disk_sig == (path, sig) else sig
+        return (path, _version_seq, external_sig)
 
 
 def set_db_path(path: Optional[str]) -> None:
-    global _DB_PATH_OVERRIDE, _write_seq
-    _DB_PATH_OVERRIDE = path
-    _write_seq += 1
+    global _DB_PATH_OVERRIDE, _write_seq, _version_seq, _own_disk_sig, _heartbeat_disk_sig, _last_visible_sig
+    with _cv_lock:
+        _DB_PATH_OVERRIDE = path
+        _write_seq += 1
+        _version_seq += 1
+        _own_disk_sig = None
+        _heartbeat_disk_sig = None
+        _last_visible_sig = None
 
 
 def use_state_dir(state_dir: str) -> None:
@@ -87,10 +117,17 @@ def is_script_busy(script: Optional[dict]) -> bool:
 
 
 @contextmanager
-def connect(write: bool = False) -> Iterator[sqlite3.Connection]:
-    global _write_seq
+def connect(
+    write: bool = False,
+    *,
+    bump_revision: bool = True,
+    versions_dirty: bool = True,
+) -> Iterator[sqlite3.Connection]:
+    global _write_seq, _version_seq, _own_disk_sig, _heartbeat_disk_sig
+    path = db_path()
+    timeout = 30.0 if write else sqlite_util.DEFAULT_TIMEOUT
     try:
-        with sqlite_util.connect(db_path(), write=write) as conn:
+        with sqlite_util.connect(path, write=write, timeout=timeout) as conn:
             conn.row_factory = sqlite3.Row
             yield conn
     finally:
@@ -98,7 +135,15 @@ def connect(write: bool = False) -> Iterator[sqlite3.Connection]:
             # Bump strictly AFTER commit/close under _cv_lock so concurrent readers
             # never cache pre-commit WAL snapshot rows under the post-write revision.
             with _cv_lock:
-                _write_seq += 1
+                sig = _disk_sig(path)
+                _own_disk_sig = (path, sig)
+                if bump_revision:
+                    _write_seq += 1
+                    _heartbeat_disk_sig = None
+                else:
+                    _heartbeat_disk_sig = (path, sig)
+                if versions_dirty:
+                    _version_seq += 1
 
 
 def _now() -> str:
@@ -363,9 +408,10 @@ def count_scripts_by_column() -> dict[str, int]:
 def update_script(script_id: str, **fields: Any) -> None:
     if not fields:
         return
+    versions_dirty = "current_version" in fields
     fields = _encode({**fields, "updated_at": _now()}, _SCRIPT_JSON)
     assignments = ", ".join(f"{k} = ?" for k in fields)
-    with connect(write=True) as conn:
+    with connect(write=True, versions_dirty=versions_dirty) as conn:
         conn.execute(f"UPDATE scripts SET {assignments} WHERE id = ?", (*fields.values(), script_id))
 
 
@@ -420,7 +466,7 @@ def beating(touch, key: str, every: float = HEARTBEAT_SECONDS) -> Iterator[None]
 
 
 def touch_script(script_id: str) -> None:
-    with connect(write=True) as conn:
+    with connect(write=True, bump_revision=False, versions_dirty=False) as conn:
         conn.execute("UPDATE scripts SET heartbeat_at = ? WHERE id = ?", (time.time(), script_id))
 
 
@@ -656,7 +702,7 @@ def update_recheck(recheck_id: str, **fields: Any) -> None:
 
 
 def touch_recheck(recheck_id: str) -> None:
-    with connect(write=True) as conn:
+    with connect(write=True, bump_revision=False, versions_dirty=False) as conn:
         conn.execute("UPDATE rechecks SET heartbeat_at = ? WHERE id = ?", (time.time(), recheck_id))
 
 
@@ -767,12 +813,12 @@ def get_version(script_id: str, version: int) -> dict | None:
 
 
 def current_versions(script_ids: list[str]) -> dict[str, dict]:
-    """Current versions for a page, cached per db_revision instead of re-decoding all JSON on every request."""
+    """Current versions for a page, cached across heartbeats and non-version DB writes."""
     global _cv_revision, _cv_rows
     ids = list(dict.fromkeys(script_ids))
     if not ids:
         return {}
-    rev = db_revision()
+    rev = _versions_revision()
     with _cv_lock:
         if _cv_revision == rev:
             missing = [sid for sid in ids if sid not in _cv_rows]
@@ -957,7 +1003,7 @@ def list_all_renders() -> list[dict]:
 
 
 def touch_render(render_id: str) -> None:
-    with connect(write=True) as conn:
+    with connect(write=True, bump_revision=False, versions_dirty=False) as conn:
         conn.execute("UPDATE renders SET heartbeat_at = ? WHERE id = ?", (time.time(), render_id))
 
 
@@ -985,7 +1031,7 @@ def update_render(render_id: str, **fields: Any) -> None:
         return
     fields = _encode({**fields, "updated_at": _now()}, _RENDER_JSON)
     assignments = ", ".join(f"{k} = ?" for k in fields)
-    with connect(write=True) as conn:
+    with connect(write=True, versions_dirty=False) as conn:
         conn.execute(f"UPDATE renders SET {assignments} WHERE id = ?", (*fields.values(), render_id))
 
 

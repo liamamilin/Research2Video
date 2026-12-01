@@ -1,8 +1,7 @@
-name: 每日重要热点 · 合集
+name: 每日重要热点 · 资讯速览（v2 合集）
 job: chains/hot_trends
-recipe: flash
-audience: non_tech
-reverify: false
+recipe: news_digest_v2
+audience: general
 auto: 1
 render:
   video_speed: 1.25

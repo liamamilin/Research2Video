@@ -41,23 +41,26 @@ CREATION_STATEMENTS: dict[int, str] = {
     0: "不标注",
     1: "包含 AI 生成内容",
     3: "内容含营销信息",
+    4: "个人观点，仅供参考",
 }
 
 
 def clean_creation_statement(value: object) -> int:
-    """Validate Bilibili creation_statement ID: 0 (none), 1 (AI generated), 3 (marketing)."""
+    """Validate a Bilibili creation statement ID."""
+    allowed = "、".join(f"{key}（{label}）" for key, label in CREATION_STATEMENTS.items())
+    invalid = f"创作声明仅支持 {allowed}。"
     if value is None or value == "":
         return 0
     if isinstance(value, dict):
         value = value.get("id")
     if isinstance(value, bool):
-        raise BilibiliError("创作声明仅支持 0（不标注）、1（包含 AI 生成内容）或 3（内容含营销信息）。")
+        raise BilibiliError(invalid)
     try:
         stmt_id = int(value)
     except (TypeError, ValueError) as exc:
-        raise BilibiliError("创作声明仅支持 0（不标注）、1（包含 AI 生成内容）或 3（内容含营销信息）。") from exc
+        raise BilibiliError(invalid) from exc
     if stmt_id not in CREATION_STATEMENTS:
-        raise BilibiliError("创作声明仅支持 0（不标注）、1（包含 AI 生成内容）或 3（内容含营销信息）。")
+        raise BilibiliError(invalid)
     return stmt_id
 
 

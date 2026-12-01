@@ -7,6 +7,7 @@ keywords:
 - 链上安全
 jobs:
 - chains/blockchain_updates
+- chains/blockchain_deep_research
 render:
   video_speed: 1.25
 content:

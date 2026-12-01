@@ -384,6 +384,26 @@ def report_has_content(source: Source | None, path: str, root: str) -> bool:
     if selection.get("strategy") == MARKER and selection.get("candidate_count") == 0:
         return False
     if source is None:
+        full_path = os.path.join(root, path)
+        receipt_path = os.path.splitext(full_path)[0] + ".scan-receipt.json"
+        if os.path.isfile(receipt_path):
+            try:
+                with open(receipt_path, encoding="utf-8") as handle:
+                    if (json.load(handle) or {}).get("status") == "no_material_updates":
+                        return False
+            except (OSError, ValueError):
+                pass
+        if os.path.isfile(full_path):
+            try:
+                from core.video import writer
+
+                with open(full_path, encoding="utf-8") as handle:
+                    body = writer.report_body(handle.read())
+                body = re.sub(r"\A---\s*\n.*?\n---\s*(?:\n|\Z)", "", body, count=1, flags=re.S).strip()
+                if not body or body.startswith("本次暂无新题材"):
+                    return False
+            except OSError:
+                pass
         return True
     with open(os.path.join(root, path), encoding="utf-8") as handle:
         return bool(parse(source, handle.read(), "2000-01-01"))

@@ -16,6 +16,7 @@ def test_clean_creation_statement_validates_known_ids():
     assert bilibili.clean_creation_statement(1) == 1
     assert bilibili.clean_creation_statement(3) == 3
     assert bilibili.clean_creation_statement({"id": 3}) == 3
+    assert bilibili.clean_creation_statement(4) == 4
     for bad in (2, -1, 99, True, "abc"):
         with pytest.raises(bilibili.BilibiliError):
             bilibili.clean_creation_statement(bad)
@@ -66,7 +67,8 @@ def test_platform_store_persists_creation_statement_setting(tmp_path):
     assert saved["creation_statement"] == 3
 
 
-def test_upload_passes_selected_creation_statement_extra_fields(tmp_path, monkeypatch):
+@pytest.mark.parametrize("statement", [3, 4])
+def test_upload_passes_selected_creation_statement_extra_fields(tmp_path, monkeypatch, statement):
     video = tmp_path / "video.mp4"
     cover = tmp_path / "cover.jpg"
     video.write_bytes(b"mp4")
@@ -103,21 +105,32 @@ def test_upload_passes_selected_creation_statement_extra_fields(tmp_path, monkey
         video,
         {
             "title": "标题", "description": "简介", "tags": ["科技"],
-            "tid": 95, "cover": str(cover), "creation_statement": 3,
+            "tid": 95, "cover": str(cover), "creation_statement": statement,
         },
         work_dir,
     )
     assert bvid == "BV1abcdefgh1"
     upload_cmd = seen_args[-1]
     idx = upload_cmd.index("--extra-fields")
-    assert json.loads(upload_cmd[idx + 1]) == {"creation_statement": {"id": 3}}
+    assert json.loads(upload_cmd[idx + 1]) == {"creation_statement": {"id": statement}}
 
 
 def test_local_video_fields_accepts_creation_statement():
     from web.services.local_video import LocalVideoFields
 
-    parsed = LocalVideoFields(title="标题", tid=231, creation_statement=3)
-    assert parsed.creation_statement == 3
+    parsed = LocalVideoFields(title="标题", tid=231, creation_statement=4)
+    assert parsed.creation_statement == 4
+
+
+def test_draft_validates_creation_statement_for_bilibili_only():
+    from web.services.distributions import validate_draft
+
+    validate_draft({"title": "标题", "creation_statement": 4}, "bilibili")
+    for bad in (2, True, "4"):
+        with pytest.raises(ValueError, match="创作声明"):
+            validate_draft({"creation_statement": bad}, "bilibili")
+    with pytest.raises(ValueError, match="字段"):
+        validate_draft({"creation_statement": 4}, "douyin")
 
 
 def test_submitted_reconcile_does_not_head_of_line_block_newer_videos(tmp_path, monkeypatch):

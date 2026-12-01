@@ -25,7 +25,7 @@ class LocalVideoFields(BaseModel):
     description: str | None = Field(default=None, max_length=20000)
     tags: list[str] | None = Field(default=None, max_length=30)
     tid: int | None = Field(default=None, ge=1, le=65535)
-    creation_statement: int | None = Field(default=None, description='B站创作声明：0=不标注，1=包含 AI 生成内容，3=内容含营销信息')
+    creation_statement: int | None = Field(default=None, description='B站创作声明：0=不标注，1=包含 AI 生成内容，3=内容含营销信息，4=个人观点，仅供参考')
     first_comment: dict | None = None
 
 

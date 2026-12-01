@@ -1,0 +1,8 @@
+name: 每日重要热点 · 深度研究（v2 单条）
+job: chains/hot_trends_deep_research
+recipe: deep_research_v2
+audience: general
+auto: 1
+render:
+  video_speed: 1.25
+  voice_id: voxcpm_anchor

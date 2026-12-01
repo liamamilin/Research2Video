@@ -150,7 +150,9 @@ def validate_draft(payload: dict, platform: str) -> None:
     from core.social.adapter import AdapterError
     error = AdapterError if platform in SOCIAL_PLATFORMS else ValueError
     # A draft is editable content, never a provider payload, path or credential.
-    allowed = {"title", "description", "tags", "tid", "first_comment"} if platform == "bilibili" else {"title", "description", "tags", "first_comment"}
+    allowed = {"title", "description", "tags", "first_comment"}
+    if platform == "bilibili":
+        allowed.update({"tid", "creation_statement"})
     if not isinstance(payload, dict) or set(payload) - allowed or len(json.dumps(payload, ensure_ascii=False)) > 60000:
         raise error("发布包字段或长度不正确。")
     if not isinstance(payload.get("title", ""), str) or not isinstance(payload.get("description", ""), str):
@@ -160,6 +162,11 @@ def validate_draft(payload: dict, platform: str) -> None:
         raise error("发布包标签格式不正确。")
     if "tid" in payload and (type(payload["tid"]) is not int or not 0 <= payload["tid"] <= 65535):
         raise error("投稿分区格式不正确。")
+    if "creation_statement" in payload:
+        from web.services.bilibili import CREATION_STATEMENTS
+        statement = payload["creation_statement"]
+        if type(statement) is not int or statement not in CREATION_STATEMENTS:
+            raise error("创作声明格式不正确。")
     if "first_comment" in payload:
         comment = payload["first_comment"]
         if (not isinstance(comment, dict) or set(comment) - {"enabled", "text", "pin"}

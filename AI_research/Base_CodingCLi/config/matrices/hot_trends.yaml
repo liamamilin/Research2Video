@@ -7,6 +7,7 @@ keywords:
 - 民生消费
 jobs:
 - chains/hot_trends
+- chains/hot_trends_deep_research
 render:
   video_speed: 1.25
 content:

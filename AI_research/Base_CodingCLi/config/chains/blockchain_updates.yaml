@@ -2,7 +2,6 @@ key: blockchain_updates
 name: 区块链动态
 job: chains/blockchain_updates
 outputs:
-- blockchain_each
 - blockchain_daily
 owned:
 - jobs/chains/blockchain_updates.yaml
