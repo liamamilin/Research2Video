@@ -520,9 +520,11 @@ class ResearchEngine:
                     import json
                     initial_path = output_path + ".audience-initial-" + hashlib.sha256(cleaned.encode()).hexdigest()[:16] + ".json"
                     atomic_write(initial_path, json.dumps({"report": initial_report}, ensure_ascii=False) + "\n")
+                    covered_history = self._covered_videos_block(job_name)
+                    extra_kwargs = {"covered_history": covered_history} if covered_history else {}
                     cleaned, audience_detail = audience_strategy.prepare_report(
                         job, cleaned, "\n\n".join([source_block or "", *getattr(agent, "materials", [])]),
-                        LLMConfig.from_system(self.sys, "ai"), cancel_token=self._cancel)
+                        LLMConfig.from_system(self.sys, "ai"), cancel_token=self._cancel, **extra_kwargs)
                     if audience_direct and (audience_detail.get("status") == "kept_original" or not cleaned.strip()):
                         logger.warning("Audience-direct failed for '%s'; falling back to ResearchAgent", job_name)
                         raw_content, fallback_usage = _run_fetch_agent()
@@ -883,7 +885,7 @@ class ResearchEngine:
             "time": now.strftime("%H-%M-%S"),
             "datetime": now.strftime("%Y-%m-%d_%H-%M-%S"),
             "recent_outcomes": self._outcomes_block(),
-            "reported_events": self._reported_events(),
+            "reported_events": self._reported_events(job.get("_file")),
         }
         # Caller-supplied values win, so a pipeline can override e.g. {date}.
         # getattr because a few callers build the engine via __new__ to exercise
@@ -918,8 +920,80 @@ class ResearchEngine:
         return urls
 
 
+    def _covered_videos_block(self, job_name: Optional[str] = None, *, days: int = 45, limit: int = 40) -> str:
+        """Recent produced video titles for this job from video.db, so evergreen jobs skip already-made topics upfront."""
+        target_job = job_name or getattr(self, "_current_job_key", None)
+        if not target_job:
+            return ""
+        workspace = getattr(self, "workspace_dir", ".")
+        vdb = os.path.join(workspace, "state", "video.db")
+        if not os.path.isfile(vdb):
+            return ""
+        try:
+            from . import sqlite_util
+            from .video import production as video_production
+
+            config_dir = getattr(self, "config_dir", None) or os.path.join(workspace, "config")
+            jobs_dir = getattr(self, "jobs_dir", None) or os.path.join(workspace, "jobs")
+            prod_ids: list[str] = []
+            try:
+                prod_ids = [
+                    key for key, cfg in video_production.load_all(config_dir, jobs_dir).items()
+                    if cfg.job == target_job
+                ]
+            except Exception:
+                prod_ids = []
+
+            now = self._now() if hasattr(self, "_date_override") else datetime.now()
+            cutoff = (now - timedelta(days=days)).strftime("%Y-%m-%d")
+            clauses = ["s.research_job = ?"]
+            params: list = [target_job]
+            if prod_ids:
+                clauses.append(f"s.production IN ({','.join('?' for _ in prod_ids)})")
+                params.extend(prod_ids)
+            where_job = "(" + " OR ".join(clauses) + ")"
+            params.extend([cutoff, limit * 2])
+
+            with sqlite_util.connect_readonly(vdb) as conn:
+                rows = conn.execute(
+                    "SELECT substr(s.created_at, 1, 10) AS day,"
+                    " COALESCE(NULLIF(json_extract(s.topic, '$.story.title'), ''),"
+                    "          NULLIF(v.title, ''),"
+                    "          NULLIF(json_extract(s.topic, '$.title'), '')) AS title"
+                    " FROM scripts s"
+                    " LEFT JOIN script_versions v ON v.script_id = s.id AND v.version = s.current_version"
+                    f" WHERE {where_job}"
+                    " AND s.archived = 0"
+                    " AND s.status NOT IN ('FAILED', 'SKIPPED')"
+                    " AND substr(s.created_at, 1, 10) >= ?"
+                    " ORDER BY s.created_at DESC LIMIT ?",
+                    params,
+                ).fetchall()
+            seen: set[str] = set()
+            items: list[str] = []
+            for row in rows:
+                title = str(row["title"] or "").strip()
+                if not title or title in seen:
+                    continue
+                seen.add(title)
+                items.append(f"- {row['day']} | {title}")
+                if len(items) >= limit:
+                    break
+            if not items:
+                return ""
+            return (
+                f"以下为本栏目近 {days} 天已制作的视频选题（共 {len(items)} 条，严格避重——"
+                "请勿换个标题或示例重做同一操作、同一功能或同一横向对比；仅当官方发布实质新版本、新机制或价格变化时才可按「更新」另立新题；"
+                "若本次素材均已覆盖，请直接返回空候选 / 本次暂无新题材，不要凑数重复）：\n"
+                + "\n".join(items)
+            )
+        except Exception as exc:  # noqa: BLE001 - never break a run over video.db lookup
+            logger.debug("Covered videos memory skipped for %s: %s", target_job, exc)
+            return ""
+
     def _reported_events(self, job_name: Optional[str] = None, *, limit: Optional[int] = None) -> str:
         """Sources already reported in recent rounds (suppress duplicates)."""
+        parts: list[str] = []
         try:
             sys_cfg = getattr(self, "sys", None) or {}
             cfg = (sys_cfg.get("research") or {}).get("event_memory") or {}
@@ -929,20 +1003,25 @@ class ResearchEngine:
 
             events.use_state_dir(
                 os.path.join(getattr(self, "workspace_dir", "."), "state"))
-            return events.reported_block(
+            block = events.reported_block(
                 days=int(cfg.get("days", 7)),
                 limit=int(limit if limit is not None else cfg.get("limit", 15)),
                 # other matrices' sources: a medical round must not make AI skip its news, nor the other way round
                 exclude_jobs=getattr(self, "_events_exclude", None),
                 prefer_job=job_name or getattr(self, "_current_job_key", None),
             )
+            if block:
+                parts.append(block)
         except Exception as exc:  # noqa: BLE001 - never break a run over memory
             # Degrading to no memory is the right behaviour, but it is silent:
             # the run proceeds and simply re-reports what earlier rounds already
             # covered, with nothing in the log to explain why.
             logger.warning("Event memory unavailable, continuing without it: %s",
                            str(exc)[:200])
-            return ""
+        covered = self._covered_videos_block(job_name)
+        if covered:
+            parts.append(covered)
+        return "\n\n".join(parts)
 
     @staticmethod
     def _outcomes_block() -> str:

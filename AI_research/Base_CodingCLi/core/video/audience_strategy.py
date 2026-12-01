@@ -135,7 +135,15 @@ def validate_sources(selection: Selection, items: list[dict]) -> None:
             raise ValueError("选题引用了不存在或未入选的素材编号")
 
 
-def select(client, channel: str, items: list[dict], report: str, *, job: dict | None = None) -> Selection:
+def select(
+    client,
+    channel: str,
+    items: list[dict],
+    report: str,
+    *,
+    job: dict | None = None,
+    covered_history: str = "",
+) -> Selection:
     """Choose from an index, then reconsider using the selected complete sources."""
     context = selection_context(channel)
     if job is not None:
@@ -152,6 +160,8 @@ def select(client, channel: str, items: list[dict], report: str, *, job: dict | 
                     + "\n只在本栏目范围内比较候选。共用来源中的其他产品或主题只能作为必要背景，"
                     "不能因为更热门或覆盖更广就替换栏目的主问题。原任务要求跨品牌比较时继续跨品牌比较，"
                     "不把所有栏目统一限制到某一品牌。拓宽受众不等于改变栏目范围。")
+    if (covered_history or "").strip():
+        context += "\n\n" + covered_history.strip()
     prior_block = ("\n原报告供了解已写角度，可重新选择：\n" + report) if (report or "").strip() else ""
     first = call_json(client, SELECT_PROMPT, context + prior_block
                       + "\n来源索引：\n" + source_index(items), Selection, temperature=0.4,
@@ -272,7 +282,15 @@ def render_report(selection: Selection, items: list[dict], channel: str, *, orig
     return "\n".join(lines) + "\n"
 
 
-def prepare_report(job: dict, report: str, material: str, llm_config, *, cancel_token=None) -> tuple[str, dict]:
+def prepare_report(
+    job: dict,
+    report: str,
+    material: str,
+    llm_config,
+    *,
+    cancel_token=None,
+    covered_history: str = "",
+) -> tuple[str, dict]:
     """Run the tested index/full-text selection before publishing a new research report."""
     from core.llm import LLMClient
     channel = job_channel(job)
@@ -295,7 +313,8 @@ def prepare_report(job: dict, report: str, material: str, llm_config, *, cancel_
     client = None
     try:
         client = LLMClient(llm_config, cancel_token=cancel_token)
-        chosen = select(client, channel, items, report, job=job)
+        extra = {"covered_history": covered_history} if (covered_history or "").strip() else {}
+        chosen = select(client, channel, items, report, job=job, **extra)
         return render_report(chosen, items, channel, original_report=report), {
             "strategy": MARKER, "version": VERSION, "channel": channel,
             "selection": chosen.model_dump(), "candidate_count": len(chosen.candidates), "usage": dict(client.usage),

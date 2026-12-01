@@ -37,3 +37,66 @@ def test_both_selection_passes_receive_job_scope_without_system_configuration(mo
     assert detail["candidate_count"] == 1
     assert "原栏目名称" not in report  # instructions are context, not manuscript material
 
+
+def test_covered_history_is_injected_into_both_selection_passes_and_built_from_video_db(monkeypatch, tmp_path):
+    from core.engine import ResearchEngine
+    from core.video import store
+
+    # 1. Build a small isolated workspace with production binding + video.db rows
+    (tmp_path / "config" / "production").mkdir(parents=True)
+    (tmp_path / "jobs" / "ai_media").mkdir(parents=True)
+    (tmp_path / "jobs" / "ai_media" / "ai_tool_tutorials.yaml").write_text(
+        "name: AI 工具教程\noutput: output/ai_tutorial/{date}.md\n", encoding="utf-8"
+    )
+    (tmp_path / "config" / "production" / "ai_tool_tutorials.yaml").write_text(
+        "name: AI 工具教程\njob: ai_media/ai_tool_tutorials\nrecipe: chatgpt_acquisition\nauto: 1\n",
+        encoding="utf-8",
+    )
+    prev_db = store.db_path()
+    try:
+        store.set_db_path(str(tmp_path / "state" / "video.db"))
+        store.init_db()
+        s_ok = store.create_script(
+            "chatgpt_acquisition",
+            {"title": "Qoder Worktree 隔离修改", "story": {"title": "Qoder Worktree 隔离修改"}},
+            production="ai_tool_tutorials",
+        )
+        store.update_script(s_ok["id"], status="APPROVED")
+        s_skip = store.create_script(
+            "chatgpt_acquisition",
+            {"title": "已被跳过的重复题"},
+            production="ai_tool_tutorials",
+        )
+        store.update_script(s_skip["id"], status="SKIPPED")
+    finally:
+        store.set_db_path(prev_db)
+
+    eng = ResearchEngine.__new__(ResearchEngine)
+    eng.workspace_dir = str(tmp_path)
+    eng.config_dir = str(tmp_path / "config")
+    eng.jobs_dir = str(tmp_path / "jobs")
+    eng.sys = {}
+
+    covered = eng._covered_videos_block("ai_media/ai_tool_tutorials")
+    assert "Qoder Worktree 隔离修改" in covered
+    assert "已被跳过的重复题" not in covered
+
+    # 2. Both selection passes receive covered_history
+    seen_users = []
+
+    class Client:
+        usage = {}
+        def __init__(self, *args, **kwargs): pass
+        def close(self): pass
+
+    def model(client, system, user, *args, **kwargs):
+        seen_users.append(user)
+        return chosen()
+
+    monkeypatch.setattr("core.llm.LLMClient", Client)
+    monkeypatch.setattr(strategy, "call_json", model)
+    job = {"_file": "ai_media/ai_tool_tutorials", "content_strategy": strategy.MARKER, "name": "AI 工具教程"}
+    strategy.prepare_report(job, "# 原稿", MATERIAL, object(), covered_history=covered)
+    assert len(seen_users) == 2
+    assert all("Qoder Worktree 隔离修改" in u for u in seen_users)
+
