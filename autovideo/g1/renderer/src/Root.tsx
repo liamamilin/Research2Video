@@ -295,9 +295,30 @@ function isDarkScene(scene: Scene, ir: Timeline, sceneIndex?: number): boolean {
   }
   return true;
 }
+function sceneAccent(scene: Scene, ir: Timeline, isDark: boolean, contentStyle: ContentStyle | null): {chapterIndex: number; chapterAccent: typeof CHAPTER_ACCENTS[number] | null; accent: string; softTint: string} {
+  const chapters = ir.content_structure?.chapters || [];
+  const chapterIndex = chapters.findIndex((c) => c.narration_segment_ids.includes(scene.narration_segment_ids[0]));
+  const chapterAccent = chapters.length >= 2 && chapterIndex >= 0 ? CHAPTER_ACCENTS[chapterIndex % CHAPTER_ACCENTS.length] : null;
+  const lightGreen = contentStyle ? contentStyle.accent : defaultPaper.green;
+  const primaryLight = contentStyle ? lightGreen : (chapterAccent ? chapterAccent.light : lightGreen);
+  const chapterLight = chapterIndex === 0 ? primaryLight : (chapterAccent ? chapterAccent.light : primaryLight);
+  const accent = isDark ? (chapterAccent ? chapterAccent.dark : darkPaper.green) : chapterLight;
+  const softTint = isDark ? (chapterAccent?.darkSoft ?? 'rgba(227,106,86,0.14)') : (chapterIndex === 0 && contentStyle ? contentStyle.soft : (chapterAccent?.soft ?? '#F2E8E1'));
+  return {chapterIndex, chapterAccent, accent, softTint};
+}
+function InformationOverlay({ir, frame, isDark, accent}: {ir: Timeline; frame: number; isDark: boolean; accent: string}) {
+  const large = ir.presentation?.density === 'large';
+  const caption = (ir.caption_cues ?? ir.narration.segments).find((s) => frame >= Math.floor((s.start_ms*30+500)/1000) && frame < Math.floor((s.end_ms*30+500)/1000));
+  const textStyle = {overflowWrap:'anywhere', whiteSpace:'normal', wordBreak:'normal', textWrap:'pretty'} as React.CSSProperties;
+  return <>
+    <div style={{position:'absolute',bottom:60,left:120,right:120,display:'flex',justifyContent:'center',alignItems:'flex-end',minHeight:80}}>{caption && <div style={{maxWidth:1560,padding:'13px 26px',boxSizing:'border-box',background:isDark?'rgba(12,11,10,0.88)':'rgba(28,27,25,0.86)',border:isDark?'1px solid rgba(246,243,237,0.15)':undefined,boxShadow:isDark?'0 12px 30px rgba(0,0,0,0.46)':'0 8px 20px rgba(25,27,26,0.12)',color:'#F6F3ED',borderRadius:14,fontSize:large ? (caption.text.length > 32 ? 36 : 44) : caption.text.length > 32 ? 30 : 38,lineHeight:1.45,textAlign:'center',...textStyle}}><Tech text={caption.text}/></div>}</div>
+    <div style={{position:'absolute',left:0,bottom:0,height:4,width:`${100*(frame+1)/ir.total_frames}%`,background:accent}}/>
+    <Audio src={staticFile(ir.audio_public_file)}/>
+  </>;
+}
 const ease = (value: number) => 1-Math.pow(1-Math.max(0, Math.min(1, value)), 3);
-function InformationVideo({ir, badge, sceneOverride, frameOverride, stageOnly=false, hideStage=false}:
-  {ir: Timeline; badge?: Badge; sceneOverride?:Scene; frameOverride?:number; stageOnly?:boolean; hideStage?:boolean}) {
+function InformationVideo({ir, badge, sceneOverride, frameOverride, stageOnly=false, hideStage=false, hideOverlay=false}:
+  {ir: Timeline; badge?: Badge; sceneOverride?:Scene; frameOverride?:number; stageOnly?:boolean; hideStage?:boolean; hideOverlay?:boolean}) {
   const contentStyle = React.useContext(ContentStyleContext);
   const brandHeader = React.useContext(BrandHeaderContext);
   const visualScale = React.useContext(VisualScaleContext);
@@ -307,15 +328,11 @@ function InformationVideo({ir, badge, sceneOverride, frameOverride, stageOnly=fa
   const sceneIndex = sceneOverride?ir.scenes.indexOf(sceneOverride):Math.max(0, ir.scenes.findIndex((s) => frame >= s.start_frame && frame < s.end_frame));
   const scene = sceneOverride??ir.scenes[sceneIndex], p = scene.props;
   const chapters = ir.content_structure?.chapters || [];
-  const chapterIndex = chapters.findIndex((c) => c.narration_segment_ids.includes(scene.narration_segment_ids[0]));
   const isDark = !stageOnly && isDarkScene(scene, ir, sceneIndex);
-  const chapterAccent = chapters.length >= 2 && chapterIndex >= 0 ? CHAPTER_ACCENTS[chapterIndex % CHAPTER_ACCENTS.length] : null;
-  const primaryLight = contentStyle ? lightPaper.green : (chapterAccent ? chapterAccent.light : lightPaper.green);
-  const chapterLight = chapterIndex === 0 ? primaryLight : (chapterAccent ? chapterAccent.light : primaryLight);
+  const {chapterIndex, accent, softTint} = sceneAccent(scene, ir, isDark, contentStyle);
   const paper = isDark
-    ? {...darkPaper, green: chapterAccent ? chapterAccent.dark : darkPaper.green}
-    : {...lightPaper, green: chapterLight};
-  const softTint = isDark ? (chapterAccent?.darkSoft ?? 'rgba(227,106,86,0.14)') : (chapterIndex === 0 && contentStyle ? contentStyle.soft : (chapterAccent?.soft ?? '#F2E8E1'));
+    ? {...darkPaper, green: accent}
+    : {...lightPaper, green: accent};
   // Short videos (presentation.density 'large') scale every text size by 1.3; g2/information_motion.py::scaled() mirrors this for text fit.
   const large = ir.presentation?.density === 'large';
   const S = (size: number) => large ? Math.round(size * 1.3) : size;
@@ -514,27 +531,33 @@ function InformationVideo({ir, badge, sceneOverride, frameOverride, stageOnly=fa
     </>}
     </div>
     {!stageOnly&&scene.component==='concept_reveal'&&(()=>{const anchor=(p.takeaway||(scene.purpose!==heading?scene.purpose:''))?.trim();const safeCaption=!caption||caption.text.length<=48;if(!anchor||anchor===heading||anchor.length>28||!safeCaption)return null;const showAt=scene.start_frame+Math.round((scene.end_frame-scene.start_frame)*0.45);const a=ease((frame-showAt)/16);if(a<=0.01)return null;return <div style={{position:'absolute',left:140,right:140,top:836,textAlign:'center',fontFamily:SERIF_FONT,fontSize:28,fontWeight:600,lineHeight:1.3,color:isDark?paper.green:paper.muted,opacity:a,transform:`translateY(${(1-a)*8}px)`,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}><Tech text={anchor}/></div>;})()}
-    {!stageOnly&&<><div style={{position:'absolute',bottom:60,left:120,right:120,display:'flex',justifyContent:'center',alignItems:'flex-end',minHeight:80}}>{caption && <div style={{maxWidth:1560,padding:'13px 26px',boxSizing:'border-box',background:isDark?'rgba(12,11,10,0.88)':'rgba(28,27,25,0.86)',border:isDark?'1px solid rgba(246,243,237,0.15)':undefined,boxShadow:isDark?'0 12px 30px rgba(0,0,0,0.46)':'0 8px 20px rgba(25,27,26,0.12)',color:'#F6F3ED',borderRadius:14,fontSize:large ? (caption.text.length > 32 ? 36 : 44) : caption.text.length > 32 ? 30 : 38,lineHeight:1.45,textAlign:'center',...textStyle}}><Tech text={caption.text}/></div>}</div>
-    <div style={{position:'absolute',left:0,bottom:0,height:4,width:`${100*(frame+1)/ir.total_frames}%`,background:paper.green}}/>
-    <Audio src={staticFile(ir.audio_public_file)}/></>}
+    {!stageOnly&&!hideOverlay&&<InformationOverlay ir={ir} frame={frame} isDark={isDark} accent={paper.green}/>}
   </AbsoluteFill>;
 }
 
 function ExplanationVideo({ir, badge}: {ir: Timeline; badge?: Badge}) {
   const frame = useCurrentFrame();
+  const contentStyle = React.useContext(ContentStyleContext);
   const scenes=React.useMemo(()=>linkScenes(ir.scenes),[ir.scenes]);
   const linked={...ir,scenes};
-  const scene = scenes.find(s => frame >= s.start_frame && frame < s.end_frame) ?? scenes[scenes.length-1];
+  const sceneIdx = scenes.findIndex(s => frame >= s.start_frame && frame < s.end_frame);
+  const resolvedIdx = sceneIdx >= 0 ? sceneIdx : scenes.length - 1;
+  const scene = scenes[resolvedIdx];
   if (['object_showcase', 'material_collage'].includes(scene.component) && !scene.props.shot_plan) {
     const preset = scene.component === 'material_collage' ? 'dynamic_collage' : 'object_showcase';
     return <CreativeVideo ir={{...ir,presentation:{preset}}} badge={badge} showCaptions/>;
   }
   const transition=transitionAt(scene,frame),previous=scene.previous_scene;
   if(!transition.active||!previous)return <InformationVideo ir={linked} badge={badge}/>;
-  if (isDarkScene(previous, linked) !== isDarkScene(scene, linked)) {
+  const prevIdx = scenes.indexOf(previous);
+  const prevDark = isDarkScene(previous, linked, prevIdx >= 0 ? prevIdx : undefined);
+  const currDark = isDarkScene(scene, linked, resolvedIdx);
+  if (prevDark !== currDark) {
+    const {accent} = sceneAccent(scene, linked, currDark, contentStyle);
     return <AbsoluteFill>
-      <AbsoluteFill style={{opacity:1-transition.progress}}><InformationVideo ir={linked} badge={badge} sceneOverride={previous} frameOverride={previous.end_frame-1}/></AbsoluteFill>
-      <AbsoluteFill style={{opacity:transition.progress}}><InformationVideo ir={linked} badge={badge} sceneOverride={scene} frameOverride={frame}/></AbsoluteFill>
+      <AbsoluteFill style={{opacity:1-transition.progress}}><InformationVideo ir={linked} badge={badge} sceneOverride={previous} frameOverride={previous.end_frame-1} hideOverlay/></AbsoluteFill>
+      <AbsoluteFill style={{opacity:transition.progress}}><InformationVideo ir={linked} badge={badge} sceneOverride={scene} frameOverride={frame} hideOverlay/></AbsoluteFill>
+      <InformationOverlay ir={linked} frame={frame} isDark={currDark} accent={accent}/>
     </AbsoluteFill>;
   }
   // Only the picture area dissolves. There is one uninterrupted audio track,

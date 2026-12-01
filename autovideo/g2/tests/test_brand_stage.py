@@ -101,3 +101,31 @@ def test_corner_slogan_replaces_column_subtitle_and_keeps_complete_end_card(tmp_
     folder = tmp_path / "column"; folder.mkdir()
     corner, _ = artwork(config, folder, tmp_path, "教程")
     assert not np.array_equal(arrays[0], np.asarray(Image.open(corner)))
+
+
+@pytest.mark.skipif(not FFMPEG.is_file() or not Path(FONT).is_file(), reason="local media runtime required")
+def test_adaptive_corner_uses_dark_artwork_and_alpha_on_dark_background(tmp_path):
+    from PIL import Image
+    data = tmp_path / "data"
+    config = install(data)
+    config.pop("assets")
+    config.pop("cta", None)
+    config.pop("corner_reveal_seconds", None)
+    config["intro_seconds"] = 0
+    brand_profiles.save(data, "demo", config)
+    input_dir = tmp_path / "input"; input_dir.mkdir()
+    request = brand_profiles.freeze(data, input_dir, {"brand": {"profile": "demo"}})
+    source = tmp_path / "dark_content.mp4"
+    default_runner("source", [FFMPEG, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "color=c=0x161513:s=1920x1080:r=30:d=1", "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=1",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "48000", "-ac", "2", source])
+    output = tmp_path / "brand"
+    qa = build(default_runner, FFMPEG, FFPROBE, request, input_dir, source, output)
+    assert qa["status"] == "PASS"
+    default_runner("frame", [FFMPEG, "-nostdin", "-v", "error", "-ss", "0.5", "-i", output / "video.mp4", "-frames:v", "1", tmp_path / "dark_frame.png"])
+    frame = np.asarray(Image.open(tmp_path / "dark_frame.png").convert("RGB"))
+    corner_patch = frame[36:112, 1352:1872]
+    # Dark-background masthead uses warm light lettering (#F4F0E8), clearly brighter than the #161513 canvas.
+    assert float(np.max(corner_patch)) > 180
+    # Background pixels inside the transparent masthead box stay dark (no opaque box bleed).
+    assert float(np.median(corner_patch)) < 35

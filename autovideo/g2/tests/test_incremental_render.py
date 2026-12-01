@@ -197,3 +197,18 @@ def test_try_incremental_render_splices_real_mp4_frame_accurately(tmp_path):
     assert r1 > 200 and g1 < 50 and b1 < 50
     assert r2 > 200 and g2 > 200 and b2 < 50
     assert r3 < 50 and g3 < 50 and b3 > 200
+
+
+def test_plan_incremental_window_extends_when_dark_light_cascades_to_next_scene():
+    parent_ir, parent_compiled = _sample_ir_and_compiled("cut")
+    # s2 starts as light (no dark role); s3 wants dark (role=question), so in parent s3 is dark.
+    parent_ir["scenes"][2]["props"]["story"] = {"role": "question"}
+    parent_compiled["scenes"][2]["props"]["story"] = {"role": "question"}
+    # Revising s2 to role=question makes s2 dark, which flips s3 to light (no back-to-back dark).
+    ir, compiled = deepcopy(parent_ir), deepcopy(parent_compiled)
+    ir["scenes"][1]["props"]["story"] = {"role": "question"}
+    compiled["scenes"][1]["props"]["story"] = {"role": "question"}
+
+    win, reason = plan_incremental_window(parent_ir, ir, parent_compiled, compiled, "s2")
+    assert reason == "ok" and win is not None
+    assert (win["start_frame"], win["end_frame"]) == (30, 90)

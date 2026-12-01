@@ -254,7 +254,9 @@ def build(runner, ffmpeg: Path, ffprobe: Path, request: dict, input_dir: Path,
     overlay_x = f"'W-w-{right}+24*(1-min(t/{reveal},1))'" if reveal else f"W-w-{right}"
     corner_filters = (
         f"[corner_probe]crop=520:76:{crop_x}:{crop_y},scale=1:1:flags=area,format=gray,"
-        f"lut=y='clip((val-105)*4,0,255)',scale=520:76:flags=neighbor,format=rgba[corner_mask];"
+        f"lut=y='clip((val-105)*4,0,255)',split=2[cm_rgb][cm_a];"
+        f"[cm_rgb]format=rgba[cm_rgba];"
+        f"[cm_rgba][cm_a]alphamerge,scale=520:76:flags=neighbor[corner_mask];"
         f"[{dark_idx}:v]fps=30,format=rgba[corner_d];"
         f"[1:v]fps=30,format=rgba[corner_l];"
         f"[corner_d][corner_l][corner_mask]maskedmerge{fade_suffix}[corner];"

@@ -14,11 +14,52 @@ import sys
 from pathlib import Path
 
 DISSOLVE_MAX_PAD_FRAMES = 30
+_LIGHT_LOCKED_COMPONENTS = frozenset({
+    "object_showcase", "material_collage", "data_chart", "scatter_chart", "code_demo", "flow_diagram",
+})
+_DARK_ELIGIBLE_COMPONENTS = frozenset({"title_card", "concept_reveal", "big_number", "comparison"})
 
 
 def _scene_flow_entry(scene: dict) -> str:
     flow = (scene.get("props") or {}).get("scene_flow")
     return str(flow.get("entry") or "cut") if isinstance(flow, dict) else "cut"
+
+
+def _is_dark_scene(scenes: list[dict], idx: int) -> bool:
+    """Mirror g1/renderer/src/Root.tsx::isDarkScene so dark/light cascades invalidate adjacent scenes."""
+    if idx < 0 or idx >= len(scenes):
+        return False
+    scene = scenes[idx]
+    comp = scene.get("component")
+    if comp in _LIGHT_LOCKED_COMPONENTS:
+        return False
+    if comp == "title_card":
+        return True
+    if comp not in _DARK_ELIGIBLE_COMPONENTS:
+        return False
+    story = (scene.get("props") or {}).get("story") or {}
+    role = story.get("role")
+    has_recap = bool(story.get("recap"))
+    wants_dark = has_recap or role in ("recap", "question", "result")
+    if not wants_dark:
+        return False
+    if has_recap or role == "recap":
+        return True
+    if idx > 0:
+        prev = scenes[idx - 1]
+        prev_comp = prev.get("component")
+        if prev_comp not in _LIGHT_LOCKED_COMPONENTS:
+            prev_story = (prev.get("props") or {}).get("story") or {}
+            prev_role = prev_story.get("role")
+            prev_dark = (
+                prev_comp == "title_card"
+                or bool(prev_story.get("recap"))
+                or prev_role in ("recap", "question")
+                or (prev_role == "result" and prev_comp in _DARK_ELIGIBLE_COMPONENTS)
+            )
+            if prev_dark:
+                return False
+    return True
 
 
 def plan_incremental_window(
@@ -80,9 +121,12 @@ def plan_incremental_window(
 
     start_frame = int(target["start_frame"])
     end_frame = int(target["end_frame"])
-    # Include cross-scene carry chains and trailing dissolve overlap so
-    # transitions out of the revised scene never show stale parent frames.
+    # Include dark/light alternating cascades, cross-scene carry chains, and trailing
+    # dissolve overlap so transitions out of the revised scene never show stale frames.
     idx = target_idx + 1
+    if idx < len(compiled_scenes) and _is_dark_scene(scenes, idx) != _is_dark_scene(parent_scenes, idx):
+        end_frame = int(compiled_scenes[idx]["end_frame"])
+        idx += 1
     while idx < len(compiled_scenes):
         nxt = compiled_scenes[idx]
         nxt_entry = _scene_flow_entry(nxt)
