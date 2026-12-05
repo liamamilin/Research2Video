@@ -626,6 +626,22 @@ export const listVideoTopics = (source = "opportunities", round?: string, signal
 
 export const listVideoScripts = (archived = false, signal?: AbortSignal) =>
   api<VideoScriptSummary[]>("/api/video/scripts", { query: { compact: "true", ...(archived ? { archived: "true" } : {}) }, signal });
+export const listVideoScriptsPage = (
+  opts: { archived?: boolean; limit?: number; offset?: number; matrix?: string; status?: string; q?: string } = {},
+  signal?: AbortSignal,
+) =>
+  api<VideoScriptSummary[]>("/api/video/scripts", {
+    query: {
+      compact: "true",
+      ...(opts.archived ? { archived: "true" } : {}),
+      ...(opts.limit ? { limit: opts.limit } : {}),
+      ...(opts.offset ? { offset: opts.offset } : {}),
+      ...(opts.matrix ? { matrix: opts.matrix } : {}),
+      ...(opts.status ? { status: opts.status } : {}),
+      ...(opts.q ? { q: opts.q } : {}),
+    },
+    signal,
+  });
 
 /** 归档：从看板和列表里收起来（不删除）；archived=false 取消归档。 */
 export const archiveVideoScript = (id: string, archived = true) =>

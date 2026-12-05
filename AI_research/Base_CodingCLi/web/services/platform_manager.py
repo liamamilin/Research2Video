@@ -834,6 +834,9 @@ def by_priority(waiting: list[dict], heat: dict[str, int] | None = None) -> list
     return sorted(waiting, key=lambda u: (bool(u["payload"].get("automatic")), -heat.get(u["script_id"], 0), u["created_at"]))
 
 
+_LAST_AUTO_SCAN: dict[str, tuple[object, float]] = {}
+
+
 def tick() -> None:
     """Single worker across threads/processes; unknown submissions are never automatically retried."""
     folder = directory()
@@ -850,23 +853,32 @@ def tick() -> None:
         owner = uid()
         config = db.settings()
         if config["auto_upload"]:
-            for candidate in candidates():
-                if (candidate.get('local_video') or candidate["archived"] or candidate["script_status"] != "APPROVED" or
-                    candidate["version"] != candidate["approved_version"] or candidate["version"] != candidate["current_version"]):
-                    continue
-                try:
-                    if _timestamp(candidate["completed_at"]) < config["auto_since"]:
+            scan_key = (video_store.db_revision(), config.get("auto_since"), owner)
+            prev = _LAST_AUTO_SCAN.get(str(folder))
+            now_mono = time.monotonic()
+            if prev is None or prev[0] != scan_key or now_mono - prev[1] >= 300.0:
+                found_candidates = candidates()
+                if not found_candidates:
+                    _LAST_AUTO_SCAN[str(folder)] = (scan_key, now_mono)
+                else:
+                    _LAST_AUTO_SCAN.pop(str(folder), None)
+                for candidate in found_candidates:
+                    if (candidate.get('local_video') or candidate["archived"] or candidate["script_status"] != "APPROVED" or
+                        candidate["version"] != candidate["approved_version"] or candidate["version"] != candidate["current_version"]):
                         continue
-                    pack = preview(candidate["render_id"])
-                    # Reuse the pipeline's quality hold; freshness warnings also hold unattended publishing.
-                    if pack["credibility"]["tier"] in ("serious", "verify", "unaudited") or pack["freshness_warnings"]:
-                        _log_once(logging.INFO, candidate["render_id"], "held: credibility %s, freshness %s"
-                                  % (pack["credibility"]["tier"], pack["freshness_warnings"]))
+                    try:
+                        if _timestamp(candidate["completed_at"]) < config["auto_since"]:
+                            continue
+                        pack = preview(candidate["render_id"])
+                        # Reuse the pipeline's quality hold; freshness warnings also hold unattended publishing.
+                        if pack["credibility"]["tier"] in ("serious", "verify", "unaudited") or pack["freshness_warnings"]:
+                            _log_once(logging.INFO, candidate["render_id"], "held: credibility %s, freshness %s"
+                                      % (pack["credibility"]["tier"], pack["freshness_warnings"]))
+                            continue
+                        enqueue(candidate["render_id"], pack, automatic=True)
+                    except (Error, ValueError, TypeError) as exc:
+                        _log_once(logging.WARNING, candidate["render_id"], f"skipped: {exc}")
                         continue
-                    enqueue(candidate["render_id"], pack, automatic=True)
-                except (Error, ValueError, TypeError) as exc:
-                    _log_once(logging.WARNING, candidate["render_id"], f"skipped: {exc}")
-                    continue
         task, dtime = None, None
         pending = db.pending_uploads(owner)
         queued = [u for u in pending if u["status"] == "QUEUED"]

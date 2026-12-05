@@ -18,6 +18,7 @@ def list_outputs(archived: bool = False, user=Depends(require_viewer)) -> dict:
     paths = get_settings().paths
     key = (archived, paths.config_dir, paths.jobs_dir, read_cache.state_revision(paths.state_dir))
     return read_cache.cached(
-        "outputs", key, 15.0,
+        "outputs", key, 120.0,
         lambda: outputs.collect(paths.config_dir, paths.jobs_dir, archived=archived),
+        stale_seconds=300.0,
     )

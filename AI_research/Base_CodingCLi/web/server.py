@@ -239,10 +239,10 @@ async def lifespan(app: FastAPI):
             except Exception:  # noqa: BLE001 - one bad pass must not stop the loop
                 logger.exception("hot trigger pass failed")
 
-    if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):
+    _in_process_workers = not os.environ.get("AREC_NO_AUTOPILOT_LOOP") and os.environ.get("AREC_EXTERNAL_WORKER") != "1"
+    if _in_process_workers:
         threading.Thread(target=archive_loop, name="video-archive", daemon=True).start()
         threading.Thread(target=hot_trigger_loop, name="hot-trigger", daemon=True).start()
-    if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):  # tests set this so no stray thread ticks against their data
         threading.Thread(target=autopilot_loop, name="video-autopilot", daemon=True).start()
 
     def _exc_brief(exc: Exception) -> str:
@@ -252,39 +252,46 @@ async def lifespan(app: FastAPI):
         where = f" at {os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}" if tb else ""
         return f"{type(exc).__name__}{where}"
 
+    def _run_timed(label: str, fn, *args) -> None:
+        started = time.monotonic()
+        fn(*args)
+        elapsed_ms = (time.monotonic() - started) * 1000
+        if elapsed_ms >= 3000:
+            logger.warning("Slow background tick: %s duration_ms=%.1f", label, elapsed_ms)
+
     def platform_loop() -> None:
         from web.services import platform_manager
 
-        while not sweep_stop.wait(15):
+        while not sweep_stop.wait(30):
             try:
-                platform_manager.tick()
+                _run_timed("platform-worker", platform_manager.tick)
             except Exception as exc:  # don't expose provider responses or credential-bearing messages in logs
                 logger.warning("platform worker pass failed (%s); will check again next pass", _exc_brief(exc))
 
-    if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):
+    if _in_process_workers:
         threading.Thread(target=platform_loop, name="platform-worker", daemon=True).start()
 
     def theme_loop() -> None:
         from web.services import theme_workbench
-        while not sweep_stop.wait(10):
+        while not sweep_stop.wait(20):
             try:
-                theme_workbench.tick()
+                _run_timed("theme-production", theme_workbench.tick)
             except Exception:
                 logger.exception("theme production pass failed")
 
-    if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):
+    if _in_process_workers:
         threading.Thread(target=theme_loop, name="theme-production", daemon=True).start()
 
     def douyin_loop() -> None:
         from web.services import douyin
 
-        while not sweep_stop.wait(5):
+        while not sweep_stop.wait(15):
             try:
-                douyin.tick()
+                _run_timed("douyin-worker", douyin.tick)
             except Exception as exc:
                 logger.warning("douyin worker pass failed (%s); will check again next pass", _exc_brief(exc))
 
-    if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):
+    if _in_process_workers:
         threading.Thread(target=douyin_loop, name="douyin-worker", daemon=True).start()
 
     def assistant_batch_loop() -> None:
@@ -307,13 +314,13 @@ async def lifespan(app: FastAPI):
 
     def social_loop(platform: str) -> None:
         from web.services import social_publishing
-        while not sweep_stop.wait(5):
+        while not sweep_stop.wait(15):
             try:
-                social_publishing.tick(platform)
+                _run_timed(f"publisher-{platform}", social_publishing.tick, platform)
             except Exception as exc:
                 logger.warning("social publisher pass failed for %s (%s); will retry next pass", platform, _exc_brief(exc))
 
-    if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):
+    if _in_process_workers:
         from core.social.registry import active_platforms
         for platform in active_platforms():
             threading.Thread(target=social_loop,args=(platform,),name=f"publisher-{platform}",daemon=True).start()
@@ -321,13 +328,13 @@ async def lifespan(app: FastAPI):
     def analytics_manual_loop() -> None:
         from web.services import platform_analytics
 
-        while not sweep_stop.wait(15):
+        while not sweep_stop.wait(30):
             try:
-                platform_analytics.manual_tick()
+                _run_timed("analytics-manual", platform_analytics.manual_tick)
             except Exception as exc:
                 logger.warning("video analytics manual pass failed (%s); will check again next pass", _exc_brief(exc))
 
-    if not os.environ.get("AREC_NO_AUTOPILOT_LOOP"):
+    if _in_process_workers:
         threading.Thread(target=analytics_manual_loop, name="analytics-manual", daemon=True).start()
         try:  # A/B module (spec/ab-testing.md §2): its own thread; a missing or broken module never stops startup
             from core.experiments import background as experiments_background
@@ -351,9 +358,25 @@ async def lifespan(app: FastAPI):
             anchor.execute('SELECT name FROM sqlite_master LIMIT 1').fetchall()
             database_anchors.append(anchor)
 
+    loop_watchdog = None
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        async def _event_loop_watchdog() -> None:
+            loop = asyncio.get_running_loop()
+            interval = 1.0
+            while True:
+                expected = loop.time() + interval
+                await asyncio.sleep(interval)
+                lag_ms = (loop.time() - expected) * 1000
+                if lag_ms >= 500:
+                    logger.warning("Event loop lag: %.1f ms", lag_ms)
+
+        loop_watchdog = asyncio.create_task(_event_loop_watchdog())
+
     logger.info("Web UI started")
     app.state.instance_id = uuid.uuid4().hex
     yield
+    if loop_watchdog is not None:
+        loop_watchdog.cancel()
     sweep_stop.set()
     video_render.request_shutdown()
     for anchor in database_anchors:

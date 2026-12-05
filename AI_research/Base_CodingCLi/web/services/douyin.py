@@ -690,11 +690,25 @@ def _fit_douyin_auto_pack(pack: dict) -> dict:
     return {**pack, "title": title, "description": description, "tags": tags}
 
 
+_LAST_AUTO_SCAN: dict[str, tuple[object, float]] = {}
+
+
 def _auto_enqueue(db: DouyinStore, owner: str, policy: dict) -> None:
     if not policy.get("auto_upload"):
         return
     since = float(policy.get("auto_since") or 0)
-    for candidate in candidates():
+    scan_key = (video_store.db_revision(), since, owner)
+    bucket = str(directory())
+    prev = _LAST_AUTO_SCAN.get(bucket)
+    now_mono = time.monotonic()
+    if prev is not None and prev[0] == scan_key and now_mono - prev[1] < 300.0:
+        return
+    found_candidates = candidates()
+    if not found_candidates:
+        _LAST_AUTO_SCAN[bucket] = (scan_key, now_mono)
+    else:
+        _LAST_AUTO_SCAN.pop(bucket, None)
+    for candidate in found_candidates:
         if (candidate.get("local_video") or candidate["archived"] or candidate["script_status"] != "APPROVED" or
                 candidate["version"] != candidate["approved_version"] or candidate["version"] != candidate["current_version"]):
             continue

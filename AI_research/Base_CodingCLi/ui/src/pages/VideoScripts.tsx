@@ -9,6 +9,7 @@ import {
   createVideoScript,
   listVideoCells,
   listVideoScripts,
+  listVideoScriptsPage,
   listVideoTopics,
   type ScriptStatus,
   type VideoCell,
@@ -147,25 +148,54 @@ export function VideoScriptsPage() {
   const [articleOpen, setArticleOpen] = useState(false);
   const [articleMounted, setArticleMounted] = useState(false);
 
+  const INITIAL_PAGE_SIZE = 60;
   const scripts = result?.archived === showArchived ? result.scripts : null;
+  const resultRef = useRef(result);
+  resultRef.current = result;
+  const lastLoadedAt = useRef(0);
   const load = useCallback(async () => {
     if (flight.current) return;
     const revision = snapshotRevision();
     const controller = new AbortController(); flight.current = controller; setLoading(true);
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => { timedOut = true; controller.abort(); }, 25000);
     try {
+      const cold = !resultRef.current || resultRef.current.archived !== showArchived;
+      if (cold) {
+        const firstPage = await listVideoScriptsPage({ archived: showArchived, limit: INITIAL_PAGE_SIZE, offset: 0 }, controller.signal);
+        if (!Array.isArray(firstPage)) throw new Error("文稿数据格式异常，请重试");
+        if (controller.signal.aborted || revision !== snapshotRevision()) return;
+        const initialResult = { archived: showArchived, scripts: firstPage };
+        setResult(initialResult); setError(null); lastLoadedAt.current = Date.now();
+        if (firstPage.length < INITIAL_PAGE_SIZE) {
+          savePageSnapshot(`scripts:${showArchived}`, initialResult, revision);
+          return;
+        }
+      }
       const rows = await listVideoScripts(showArchived, controller.signal);
       if (!Array.isArray(rows)) throw new Error("文稿数据格式异常，请重试");
-      if (!controller.signal.aborted && revision === snapshotRevision()) { const result = { archived: showArchived, scripts: rows }; savePageSnapshot(`scripts:${showArchived}`, result, revision); setResult(result); setError(null); }
-    } catch (e) { if (!controller.signal.aborted && revision === snapshotRevision()) setError(errorMessage(e, "加载视频文稿失败")); }
-    finally { if (flight.current === controller) { flight.current = null; setLoading(false); if (!controller.signal.aborted && revision !== snapshotRevision()) void load(); } }
+      if (!controller.signal.aborted && revision === snapshotRevision()) {
+        const nextResult = { archived: showArchived, scripts: rows };
+        savePageSnapshot(`scripts:${showArchived}`, nextResult, revision);
+        setResult(nextResult); setError(null); lastLoadedAt.current = Date.now();
+      }
+    } catch (e) {
+      if (revision === snapshotRevision() && (timedOut || !controller.signal.aborted)) {
+        setError(timedOut ? "读取文稿超时（超过 25 秒），服务可能繁忙，请点击重试" : errorMessage(e, "加载视频文稿失败"));
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (flight.current === controller) { flight.current = null; setLoading(false); if (!controller.signal.aborted && revision !== snapshotRevision()) void load(); }
+    }
   }, [showArchived]);
   useEffect(() => { setError(null); void load(); return () => { flight.current?.abort(); flight.current = null; }; }, [load]);
   const inFlight = scripts?.some((s) => IN_FLIGHT.includes(s.status) || (!["FAILED", "SKIPPED"].includes(s.status) && s.stage) || (s.render && RENDERING.includes(s.render.status))) ?? false;
   useEffect(() => {
     const refresh = () => { if (!document.hidden) void load(); };
-    const timer = window.setInterval(refresh, inFlight ? 15000 : 45000);
-    document.addEventListener("visibilitychange", refresh);
-    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
+    const onVisible = () => { if (!document.hidden && Date.now() - lastLoadedAt.current >= 10000) void load(); };
+    const timer = window.setInterval(refresh, inFlight ? 15000 : 60000);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [inFlight, load]);
   const namesLoaded = useRef(false);
   useEffect(() => {

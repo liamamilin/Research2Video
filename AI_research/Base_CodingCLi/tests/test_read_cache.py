@@ -74,6 +74,29 @@ def test_read_cache_single_flight_coalesces_concurrent_misses():
     assert calls["n"] == 1
 
 
+def test_read_cache_stale_while_revalidate_serves_stale_and_refreshes():
+    import time
+
+    read_cache.invalidate("swr_ns")
+    calls = {"n": 0}
+
+    def compute():
+        calls["n"] += 1
+        return {"v": calls["n"]}
+
+    assert read_cache.cached("swr_ns", ("k",), 0.05, compute, stale_seconds=2.0) == {"v": 1}
+    time.sleep(0.08)
+    # Past TTL but within stale_seconds: returns stale value immediately and refreshes in background.
+    assert read_cache.cached("swr_ns", ("k",), 0.05, compute, stale_seconds=2.0) == {"v": 1}
+    for _ in range(40):
+        time.sleep(0.02)
+        val = read_cache.cached("swr_ns", ("k",), 5.0, compute, stale_seconds=2.0)
+        if val == {"v": 2}:
+            break
+    assert val == {"v": 2}
+    assert calls["n"] == 2
+
+
 def test_heartbeat_keeps_db_revision_and_current_versions_warm(tmp_path):
     prev = store.db_path()
     try:

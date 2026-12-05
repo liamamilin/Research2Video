@@ -179,8 +179,9 @@ def home_board(user=Depends(require_viewer)) -> dict:
     paths = get_settings().paths
     key = (paths.config_dir, paths.jobs_dir, read_cache.state_revision(paths.state_dir))
     return read_cache.cached(
-        "video_board", key, 15.0,
+        "video_board", key, 120.0,
         lambda: video_board.board(_known_columns(), config_dir=paths.config_dir, jobs_dir=paths.jobs_dir),
+        stale_seconds=300.0,
     )
 
 
@@ -191,7 +192,7 @@ def automation_alerts(user=Depends(require_viewer)) -> list[dict]:
 
     paths = get_settings().paths
     key = (paths.state_dir, read_cache.state_revision(paths.state_dir))
-    return read_cache.cached("video_alerts", key, 15.0, automation_health.alerts)
+    return read_cache.cached("video_alerts", key, 120.0, automation_health.alerts, stale_seconds=300.0)
 
 
 class AlertAckIn(BaseModel):
@@ -227,21 +228,29 @@ def shipments(user=Depends(require_viewer), compact: bool = False, include_histo
             return [project(row) for row in rows]
         return rows
 
-    return read_cache.cached("video_shipments", key, 15.0, _compute)
+    return read_cache.cached("video_shipments", key, 120.0, _compute, stale_seconds=300.0)
 
 
 @router.get("/quality")
 def draft_quality(limit: int = 200, user=Depends(require_viewer)) -> dict:
     """How much of each approved script's generated draft survived editing (core/video/quality.py)."""
     from core.video import quality
+    from web.services import read_cache
 
-    reports = []
-    for script in store.list_scripts(limit=min(max(limit, 1), 500)):
-        row = quality.script_report(script, [store.get_version(script["id"], v["version"])
-                                             for v in store.list_versions(script["id"])])
-        if row is not None:
-            reports.append(row)
-    return {"columns": quality.summarize(reports), "scripts": reports}
+    clamped = min(max(limit, 1), 500)
+    paths = get_settings().paths
+    key = (clamped, read_cache.state_revision(paths.state_dir))
+
+    def _compute() -> dict:
+        reports = []
+        for script in store.list_scripts(limit=clamped):
+            row = quality.script_report(script, [store.get_version(script["id"], v["version"])
+                                                 for v in store.list_versions(script["id"])])
+            if row is not None:
+                reports.append(row)
+        return {"columns": quality.summarize(reports), "scripts": reports}
+
+    return read_cache.cached("video_quality", key, 120.0, _compute, stale_seconds=300.0)
 
 
 @router.get("/styles")
@@ -636,14 +645,18 @@ def list_scripts(limit: int = 100000, archived: bool = False, user=None, compact
             return [project(row) for row in rows]
         return rows
 
-    return read_cache.cached("video_scripts", key, 15.0, _compute)
+    return read_cache.cached("video_scripts", key, 120.0, _compute, stale_seconds=300.0)
 
 
 @router.get("/scripts")
 def list_scripts_http(
     request: Request,
     limit: int = 100000,
+    offset: int = 0,
     archived: bool = False,
+    matrix: str = "",
+    status: str = "",
+    q: str = "",
     user=Depends(require_viewer),
     compact: bool = False,
 ) -> Response:
@@ -653,22 +666,43 @@ def list_scripts_http(
 
     paths = get_settings().paths
     clamped = min(max(limit, 1), 100000)
-    key = (clamped, archived, compact, paths.config_dir, paths.jobs_dir, read_cache.state_revision(paths.state_dir))
+    clamped_offset = max(offset, 0)
+    matrix_filter = matrix.strip()
+    status_filter = status.strip().upper()
+    query_filter = q.strip().lower()
+    rev = read_cache.state_revision(paths.state_dir)
+    key = (clamped, clamped_offset, archived, compact, matrix_filter, status_filter, query_filter,
+           paths.config_dir, paths.jobs_dir, rev)
 
-    def _encode() -> tuple[bytes, bytes]:
-        rows = list_scripts(limit=clamped, archived=archived, user=user, compact=compact)
-        raw = json.dumps(jsonable_encoder(rows), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    def _encode() -> tuple[bytes, bytes, int]:
+        rows = list_scripts(limit=100000, archived=archived, user=user, compact=compact)
+        if matrix_filter:
+            rows = [r for r in rows if (r.get("matrix") or "_independent") == matrix_filter]
+        if status_filter:
+            rows = [r for r in rows if str(r.get("status") or "").upper() == status_filter]
+        if query_filter:
+            rows = [
+                r for r in rows
+                if query_filter in " ".join(str(x or "") for x in (
+                    r.get("title"), (r.get("topic") or {}).get("title"), r.get("job_name"),
+                    r.get("job"), r.get("matrix_name"), r.get("column_label"),
+                )).lower()
+            ]
+        total = len(rows)
+        sliced = rows[clamped_offset:clamped_offset + clamped] if (clamped_offset or clamped < total) else rows
+        raw = json.dumps(sliced, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
         gz = gzip.compress(raw, compresslevel=3) if len(raw) >= 1024 else b""
-        return raw, gz
+        return raw, gz, total
 
-    raw, gz = read_cache.cached("video_scripts_http", key, 15.0, _encode)
+    raw, gz, total = read_cache.cached("video_scripts_http", key, 120.0, _encode, stale_seconds=300.0)
+    headers = {"Vary": "Accept-Encoding", "X-Total-Count": str(total)}
     if gz and "range" not in request.headers and accepts_gzip(request.headers.get("accept-encoding", "")):
         return Response(
             content=gz,
             media_type="application/json",
-            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            headers={**headers, "Content-Encoding": "gzip"},
         )
-    return Response(content=raw, media_type="application/json", headers={"Vary": "Accept-Encoding"})
+    return Response(content=raw, media_type="application/json", headers=headers)
 
 
 class ArchiveIn(BaseModel):

@@ -19,6 +19,24 @@ def run_admission():
         raise HTTPException(409, str(exc)) from exc
 
 
+def _invalidate_chains_cache() -> None:
+    from web.services import read_cache
+
+    read_cache.invalidate("chains_list")
+    read_cache.invalidate("chains_detail")
+    read_cache.invalidate("chains_scope")
+
+
+def _chains_cache_key(key: str) -> tuple:
+    import os
+    from web.services import read_cache
+
+    p = chains.paths()
+    chains_db = os.path.join(p.state_dir, "chains.db")
+    chains_stat = (read_cache._stat_pair(chains_db), read_cache._stat_pair(chains_db + "-wal"))
+    return (key, p.config_dir, p.jobs_dir, read_cache.state_revision(p.state_dir), chains_stat)
+
+
 @router.get("")
 def listing(user=Depends(require_viewer)):
     from web.services import read_cache
@@ -35,7 +53,7 @@ def listing(user=Depends(require_viewer)):
             "access": chain_access.snapshot(),
         }
 
-    return read_cache.cached("chains_list", key, 10.0, _compute)
+    return read_cache.cached("chains_list", key, 15.0, _compute, stale_seconds=60.0)
 
 
 @router.get("/catalog")
@@ -77,7 +95,9 @@ def source_preview(body: dict, user=Depends(require_editor)):
 def create(body: dict, user=Depends(require_editor)):
     chain_access.require_write(create=True)
     try:
-        return chains.create(body, user)
+        created = chains.create(body, user)
+        _invalidate_chains_cache()
+        return created
     except (ValueError, KeyError) as e:
         raise HTTPException(422, str(e)) from e
 
@@ -92,26 +112,34 @@ def cancel(rid: str, user=Depends(require_editor)):
     chain_access.require_write(chain_runner.get(rid)["chain_id"])
     if chain_runner.get(rid).get("native_schedule") and user["role"] != "admin":
         raise HTTPException(403, "停止周期执行需要管理员")
-    return chain_runner.cancel(rid)
+    out = chain_runner.cancel(rid)
+    _invalidate_chains_cache()
+    return out
 
 
 @router.post("/runs/{rid}/retry")
 def retry(rid: str, user=Depends(require_editor)):
     chain_access.require_write(chain_runner.get(rid)["chain_id"])
     with run_admission():
-        return chain_runner.retry(rid, user)
+        out = chain_runner.retry(rid, user)
+        _invalidate_chains_cache()
+        return out
 
 
 @router.get("/{key}")
 def get(key: str, user=Depends(require_viewer)):
-    return chains.detail(key)
+    from web.services import read_cache
+
+    return read_cache.cached("chains_detail", _chains_cache_key(key), 15.0, lambda: chains.detail(key), stale_seconds=60.0)
 
 
 @router.put("/{key}")
 def update(key: str, body: dict, user=Depends(require_editor)):
     chain_access.require_write(key)
     try:
-        return chains.update(key, body, user)
+        out = chains.update(key, body, user)
+        _invalidate_chains_cache()
+        return out
     except (ValueError, KeyError) as e:
         raise HTTPException(422, str(e)) from e
 
@@ -119,7 +147,9 @@ def update(key: str, body: dict, user=Depends(require_editor)):
 @router.post("/{key}/toggle")
 def toggle(key: str, body: dict, user=Depends(require_editor)):
     chain_access.require_write(key)
-    return chains.toggle(key, body, user)
+    out = chains.toggle(key, body, user)
+    _invalidate_chains_cache()
+    return out
 
 
 @router.get("/{key}/delete-preview")
@@ -138,16 +168,22 @@ def delete(key: str, revision: str, user=Depends(require_editor)):
         and user["role"] != "admin"
     ):
         raise HTTPException(403, "删除研究周期需要管理员；可先移除本链路视频输出")
-    return chains.delete(key, revision)
+    out = chains.delete(key, revision)
+    _invalidate_chains_cache()
+    return out
 
 
 @router.post("/{key}/run", status_code=202)
 def run(key: str, body: dict, user=Depends(require_editor)):
     chain_access.require_write(key)
     with run_admission():
-        return chain_runner.start(key, body, user)
+        out = chain_runner.start(key, body, user)
+        _invalidate_chains_cache()
+        return out
 
 
 @router.get("/{key}/scope")
 def scope(key: str, user=Depends(require_viewer)):
-    return chains.scope(key)
+    from web.services import read_cache
+
+    return read_cache.cached("chains_scope", _chains_cache_key(key), 15.0, lambda: chains.scope(key), stale_seconds=60.0)
