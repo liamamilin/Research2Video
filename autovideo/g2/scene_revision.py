@@ -50,6 +50,10 @@ def run_revision(p):
                 req=p.ARTIFACTS/'scene-layout-request.json';p.write_json(req,layout_request({'scenes':[{'id':old['id'],**old['props']}]}))
                 layout=json.loads(p._run_fixed_command('scene-layout',[p.NODE,LAYOUT_SCRIPT,req],p.PROJECT))
                 old['props']['layout']=layout['scenes'][0]['layout']
+                if old['props'].get('shot_plan'):
+                    from g2 import flow_layouts
+                    old['props'].pop('layout_views', None)
+                    flow_layouts.attach({'scenes': [old]}, p)
             else:
                 from g2.information_motion import validate_text_fit
                 validate_text_fit(old)
@@ -69,10 +73,16 @@ def run_revision(p):
                 t=b['trigger'];old=old_rows[t['segment_id']];new=rows[t['segment_id']]
                 t['offset_ms']=round(t['offset_ms']*(new['end_ms']-new['start_ms'])/max(1,old['end_ms']-old['start_ms']))
         board['image_assets']=[a for a in before['assets'] if a['type']=='image']
+        if before.get('presentation',{}).get('preset')=='explanation':
+            board['presentation']='explanation'
         generated=p.compile_ir(narration,board,alignment)
-        # Presentation and chapter identities stay as saved in the parent.
-        for key in ['presentation','content_structure']:
+        # Presentation, style, non-audio assets and chapter identities stay as saved in the parent.
+        for key in ['presentation','content_structure','style']:
             if key in before:generated[key]=deepcopy(before[key])
+        existing_asset_ids={a['id'] for a in generated.get('assets',[])}
+        for asset in before.get('assets',[]):
+            if asset.get('type')!='audio' and asset.get('id') not in existing_asset_ids:
+                generated.setdefault('assets',[]).append(deepcopy(asset))
         ir=generated
         ir=retime_ir(p,ir,p.OUTPUT_SPEED)
     elif saved['operation_type']=='media_revision':
@@ -107,7 +117,24 @@ def run_revision(p):
     if saved['operation_type']=='media_revision':
         p.write_json(p.ARTIFACTS/'media-revision.json',{'parent_job_id':saved['parent_job_id'],'voice_id':p.VOICE,'video_speed':p.OUTPUT_SPEED,'voice_resynthesized':voice_changed,'narration_unchanged':True,'screen_content_unchanged':all(a['props']==b['props'] for a,b in zip(before['scenes'],ir['scenes']))})
     renderer=p.RUN_ROOT/'renderer'
-    p.run_step('render',lambda:p.render(compiled,renderer_root=renderer))
+    incremental={'used':False,'reason':'not_visual_revision'}
+    def _render_revision():
+        nonlocal incremental
+        if saved['operation_type']=='visual_revision' and not voice_changed:
+            from g2.incremental_render import try_incremental_render
+            incremental=try_incremental_render(
+                p,parent_dir=parent,parent_ir=before,ir=ir,compiled=compiled,
+                target_scene_id=saved['scene_id'],renderer_root=renderer,
+            )
+            if incremental.get('used'):
+                return
+        p.render(compiled,renderer_root=renderer)
+    p.run_step('render',_render_revision)
+    if saved['operation_type']=='visual_revision' and (p.ARTIFACTS/'scene-revision.json').is_file():
+        rev_meta=json.loads((p.ARTIFACTS/'scene-revision.json').read_text())
+        rev_meta['render_mode']='incremental' if incremental.get('used') else 'full'
+        rev_meta['incremental_render']=incremental
+        p.write_json(p.ARTIFACTS/'scene-revision.json',rev_meta)
     qa=p.run_step('verify-media',p.verify_media,compiled,alignment)
     qa.update(gate='REVISION',operation=saved['operation_type'],real_tts=voice_changed,real_llm=bool(p.CALL_RECORDS),reused_narration=True,video_form=saved['video_form'],voice_id=p.VOICE,video_speed=p.OUTPUT_SPEED)
     p.write_json(p.ARTIFACTS/'qa.json',qa);p.write_call_summary();p.write_manifest(renderer_root=renderer)

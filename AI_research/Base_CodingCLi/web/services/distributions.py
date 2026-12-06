@@ -16,26 +16,50 @@ def accounts() -> dict[str, dict]:
 
 def overview(scripts: list[dict]) -> dict[str, list[dict]]:
     """Batch reads, including disconnected historical accounts. Never expose provider payloads or credentials."""
-    ids = {s["id"] for s in scripts}
-    if not ids:
+    id_list = list(dict.fromkeys(s["id"] for s in scripts))
+    if not id_list:
         return {}
+    ids = set(id_list)
+    chunks = [id_list[i:i + 500] for i in range(0, len(id_list), 500)]
     profiles = accounts()
+    publications: list[dict] = []
+    drafts: list[dict] = []
     with store.connect() as conn:
-        publications = [dict(r) for r in conn.execute("SELECT * FROM publications ORDER BY created_at DESC") if r["script_id"] in ids]
-        drafts = [dict(r) for r in conn.execute("SELECT script_id,version,platform,account_uid,render_id,updated_at FROM distribution_drafts") if r["script_id"] in ids]
+        for chunk in chunks:
+            ph = ",".join("?" for _ in chunk)
+            publications.extend(
+                dict(r) for r in conn.execute(
+                    f"SELECT * FROM publications WHERE removed_at = '' AND script_id IN ({ph}) ORDER BY created_at DESC",
+                    chunk,
+                )
+            )
+            drafts.extend(
+                dict(r) for r in conn.execute(
+                    f"SELECT script_id,version,platform,account_uid,render_id,updated_at FROM distribution_drafts WHERE script_id IN ({ph})",
+                    chunk,
+                )
+            )
+    publications.sort(key=lambda r: r.get("created_at") or "", reverse=True)
     tasks = []
     with platform_manager.store().connect() as conn:
-        for r in conn.execute("SELECT id,uid,script_id,version,render_id,status,error,bvid,updated_at FROM uploads ORDER BY created_at DESC"):
-            if r["script_id"] in ids:
-                tasks.append({**dict(r), "platform": "bilibili", "work_id": r["bvid"]})
+        for chunk in chunks:
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(f"SELECT id,uid,script_id,version,render_id,status,error,bvid,updated_at,created_at FROM uploads WHERE script_id IN ({ph}) ORDER BY created_at DESC", chunk):
+                if r["script_id"] in ids:
+                    tasks.append({**dict(r), "platform": "bilibili", "work_id": r["bvid"]})
     with douyin.store().connect() as conn:
-        for r in conn.execute("SELECT id,uid,script_id,version,render_id,status,error,work_id,phase,updated_at FROM jobs WHERE kind='UPLOAD' ORDER BY created_at DESC"):
-            if r["script_id"] in ids:
-                tasks.append({**dict(r), "platform": "douyin"})
+        for chunk in chunks:
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(f"SELECT id,uid,script_id,version,render_id,status,error,work_id,phase,updated_at,created_at FROM jobs WHERE kind='UPLOAD' AND script_id IN ({ph}) ORDER BY created_at DESC", chunk):
+                if r["script_id"] in ids:
+                    tasks.append({**dict(r), "platform": "douyin"})
     for platform in SOCIAL_PLATFORMS:
-        for task in social_publishing.store(platform).list(kind="UPLOAD"):
-            if task['script_id'] in ids:
-                tasks.append({**task,"platform":platform})
+        with social_publishing.store(platform).connect() as conn:
+            for chunk in chunks:
+                ph = ",".join("?" for _ in chunk)
+                for task in conn.execute(f"SELECT id,uid,script_id,version,render_id,status,error,work_id,updated_at,created_at FROM jobs WHERE kind='UPLOAD' AND script_id IN ({ph}) ORDER BY created_at DESC", chunk):
+                    tasks.append({**dict(task), "platform": platform})
+    tasks.sort(key=lambda r: r.get("created_at") or "", reverse=True)
     targets = {}
 
     def target(script_id, version, platform, owner):
@@ -49,8 +73,14 @@ def overview(scripts: list[dict]) -> dict[str, list[dict]]:
                             "task": None, "publications": [], "draft": None, "can_prepare": False, "blocked_reason": ""}
         return targets[key]
 
+    versions: set[tuple[str, int]] = set()
     with store.connect() as conn:
-        versions = {(r["script_id"], r["version"]) for r in conn.execute("SELECT DISTINCT script_id,version FROM renders") if r["script_id"] in ids}
+        for chunk in chunks:
+            ph = ",".join("?" for _ in chunk)
+            versions.update(
+                (r["script_id"], r["version"])
+                for r in conn.execute(f"SELECT DISTINCT script_id,version FROM renders WHERE script_id IN ({ph})", chunk)
+            )
     versions.update((s["id"], s["current_version"]) for s in scripts)
     for script_id, version in versions:
         for platform, profile in profiles.items():
@@ -120,7 +150,9 @@ def validate_draft(payload: dict, platform: str) -> None:
     from core.social.adapter import AdapterError
     error = AdapterError if platform in SOCIAL_PLATFORMS else ValueError
     # A draft is editable content, never a provider payload, path or credential.
-    allowed = {"title", "description", "tags", "tid", "first_comment"} if platform == "bilibili" else {"title", "description", "tags", "first_comment"}
+    allowed = {"title", "description", "tags", "first_comment"}
+    if platform == "bilibili":
+        allowed.update({"tid", "creation_statement"})
     if not isinstance(payload, dict) or set(payload) - allowed or len(json.dumps(payload, ensure_ascii=False)) > 60000:
         raise error("发布包字段或长度不正确。")
     if not isinstance(payload.get("title", ""), str) or not isinstance(payload.get("description", ""), str):
@@ -130,6 +162,11 @@ def validate_draft(payload: dict, platform: str) -> None:
         raise error("发布包标签格式不正确。")
     if "tid" in payload and (type(payload["tid"]) is not int or not 0 <= payload["tid"] <= 65535):
         raise error("投稿分区格式不正确。")
+    if "creation_statement" in payload:
+        from web.services.bilibili import CREATION_STATEMENTS
+        statement = payload["creation_statement"]
+        if type(statement) is not int or statement not in CREATION_STATEMENTS:
+            raise error("创作声明格式不正确。")
     if "first_comment" in payload:
         comment = payload["first_comment"]
         if (not isinstance(comment, dict) or set(comment) - {"enabled", "text", "pin"}

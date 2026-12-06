@@ -125,9 +125,20 @@ def _run(recheck_id: str, started_by: str) -> str:
         yaml_io.atomic_create(job_path, yaml_io.dump_yaml(spec))
     store.update_recheck(recheck_id, job=job_name)
 
+    import concurrent.futures
+    from web.runner.registry import TaskRegistry
+
     task = start_job(job_name, started_by or "video", config_dir=settings.paths.config_dir,
                      jobs_dir=settings.paths.jobs_dir)
-    task.future.result(timeout=TIMEOUT_SECONDS + video_workflow.WAIT_SLACK_SECONDS)
+    try:
+        task.future.result(timeout=TIMEOUT_SECONDS + video_workflow.WAIT_SLACK_SECONDS)
+    except concurrent.futures.TimeoutError:
+        current = TaskRegistry().get(job_name)
+        if current and current.task_id == task.task_id:
+            TaskRegistry().cancel(job_name)
+        store.update_recheck(recheck_id, status="FAILED", finished_at=store._now(),
+                             error=f"复核超时（超过 {TIMEOUT_SECONDS + video_workflow.WAIT_SLACK_SECONDS} 秒），已取消后台任务")
+        return "FAILED"
     if task.status != "success":
         state = StateManager.get(job_name) or {}
         store.update_recheck(recheck_id, status="FAILED", finished_at=store._now(),

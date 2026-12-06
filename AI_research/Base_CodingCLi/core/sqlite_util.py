@@ -28,8 +28,9 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 #: Durable but not paranoid. ``FULL`` fsyncs on every commit; for the scheduler's
 #: own bookkeeping that is the right trade, for a report index read on every page
@@ -101,6 +102,18 @@ def connect(
         conn.close()
 
 
+@contextmanager
+def connect_readonly(path: str, *, timeout: float = 2.0) -> Iterator[sqlite3.Connection]:
+    """Read-only SQLite connection that always closes its file descriptor on exit."""
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        yield conn
+    finally:
+        conn.close()
+
+
 def is_wal(path: str) -> Optional[bool]:
     """Whether ``path`` is currently in WAL mode; None if it cannot be read."""
     try:
@@ -113,3 +126,26 @@ def is_wal(path: str) -> Optional[bool]:
         return None
     finally:
         conn.close()
+
+
+_SCHEMA_IDENTITIES: dict[str, tuple[int, int]] = {}
+_SCHEMA_LOCK = threading.RLock()
+
+
+def initialize_schema_once(path: str, initialize: Callable[[], None]) -> None:
+    """Ensure a schema once per physical database, including replacement recovery."""
+    def identity():
+        try:
+            stat = os.stat(path)
+            return stat.st_dev, stat.st_ino
+        except FileNotFoundError:
+            return None
+
+    with _SCHEMA_LOCK:
+        current = identity()
+        if current is not None and _SCHEMA_IDENTITIES.get(path) == current:
+            return
+        initialize()
+        current = identity()
+        if current is not None:
+            _SCHEMA_IDENTITIES[path] = current

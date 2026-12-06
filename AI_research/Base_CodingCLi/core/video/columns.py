@@ -11,13 +11,15 @@ from dataclasses import dataclass, field
 
 from .length import MAX_MINUTES, MIN_MINUTES
 
-VIDEO_FORMS = ("auto", "information_motion", "process_diagram", "kinetic_typography", "image_slideshow", "chat_dialogue", "information_cards")
+VIDEO_FORMS = ("auto", "information_motion", "process_diagram", "kinetic_typography", "image_slideshow", "chat_dialogue", "information_cards",
+               "illustrated_explainer")
 #: What a script of the column is made from: one topic (single), several items of a discovery report cut into a
 #: list video (roundup), or two subjects set against each other (comparison); see spec/video-matrix.md.
 TOPIC_KINDS = ("single", "roundup", "comparison")
 #: legacy: one model call writes the script (core/video/writer.py).
 #: adapt: the five-step adaptation (core/video/adapt/, spec/video-adaptation.md).
-WRITERS = ("legacy", "adapt")
+#: decoupled_v1: four-stage context-decoupled spoken writer + verbatim auto-chapterizer (core/video/decoupled_writer.py).
+WRITERS = ("legacy", "adapt", "decoupled_v1")
 #: job: each script runs its own research job; none: the topic brings the report it is written from (a roundup's
 #: discovery report, or the research of the script it is cut from).
 RESEARCH_MODES = ("job", "none")

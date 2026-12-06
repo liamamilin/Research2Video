@@ -18,6 +18,14 @@ from g3.file_integrity import artifact_digest
 STAGES = ("PLAN", "VOICE_ALIGN", "STORYBOARD", "SCENE_IMAGES", "BUILD_IR", "RENDER", "QUALITY_CHECK", "PACKAGE", "AUDIO_MIX")
 TERMINAL_STATES = {"COMPLETED", "FAILED", "CANCELLED"}
 SCENE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
+PRESERVED_OPTION_KEYS = (
+    "package", "packaging", "packaging_resolved", "sources",
+    "production_recipe", "production_recipe_resolved", "production_plan",
+    "production_mode", "visual_style", "production_context", "content_notices",
+    "visual_storytelling", "slideshow_images", "image_materials",
+    "slideshow_images_resolved", "chapter_keywords", "background_music",
+    "background_music_resolved", "brand", "brand_resolved", "illustration_style",
+)
 
 
 def utc_now() -> str:
@@ -52,8 +60,8 @@ class JobStore:
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
-        conn.execute("BEGIN IMMEDIATE")
         try:
+            conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
         except Exception:
@@ -181,28 +189,51 @@ class JobStore:
             raise StoreError("STORAGE_OFFLINE", "视频输出目录不可用，请连接硬盘后重试")
 
     def create_job(self, job_id: str, request: dict, *, input_document: dict | None = None) -> dict:
+        import shutil
         UUID(job_id)
         key = request.get("idempotency_key")
         fingerprint = self._request_digest(request)
+        compatible = self._compatible_request_digests(request)
+        # Fast read-only replay check before doing any disk I/O or media freezing.
+        if key is not None:
+            conn = self._connect()
+            try:
+                existing = self._submission(conn, key, fingerprint, compatible)
+            finally:
+                conn.close()
+            if existing:
+                return self.get_job(existing)
+        self._require_storage()
         job_dir = self.job_root / job_id
-        created = False
+        staging_dir = self.job_root / f".staging-{job_id}"
+        staged = False
+        moved = False
         try:
-            # Serialize the lookup, workspace creation and insert. A concurrent
-            # replay must see the committed first job before creating any files.
+            # Perform all heavy I/O (media freezing, ffprobe/ffmpeg, fsync) OUTSIDE
+            # SQLite's BEGIN IMMEDIATE write lock so concurrent worker stage updates
+            # never hit busy_timeout while a new job is being prepared.
+            staging_dir.mkdir(exist_ok=False)
+            staged = True
+            prepared = self._prepare_job_workspace(staging_dir, job_id, request, input_document=input_document)
+            existing_id = None
             with self._transaction() as conn:
-                existing = self._submission(conn, key, fingerprint, self._compatible_request_digests(request))
-                if existing:
-                    return self.get_job(existing)
-                self._require_storage()
-                job_dir.mkdir(exist_ok=False)
-                created = True
-                self._create_job(conn, job_id, request, input_document=input_document)
-                conn.execute("UPDATE jobs SET idempotency_key=?,request_sha256=? WHERE job_id=?",
-                             (key, fingerprint, job_id))
+                existing_id = self._submission(conn, key, fingerprint, compatible)
+                if not existing_id:
+                    self._require_storage()
+                    if job_dir.exists():
+                        raise FileExistsError(str(job_dir))
+                    os.rename(staging_dir, job_dir)
+                    staged = False
+                    moved = True
+                    self._insert_job_row(conn, job_id, prepared, key=key, fingerprint=fingerprint)
+            if existing_id:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                return self.get_job(existing_id)
         except BaseException:
-            if created:
-                import shutil
+            if moved:
                 shutil.rmtree(job_dir, ignore_errors=True)
+            if staged:
+                shutil.rmtree(staging_dir, ignore_errors=True)
             raise
         return self.get_job(job_id)
 
@@ -251,13 +282,13 @@ class JobStore:
             conn.close()
         return self.get_job(job_id) if job_id else None
 
-    def _create_job(self, conn: sqlite3.Connection, job_id: str, request: dict,
-                    *, input_document: dict | None = None) -> None:
+    def _prepare_job_workspace(self, workspace_dir: Path, job_id: str, request: dict,
+                               *, input_document: dict | None = None) -> dict:
         from g2.production_plan import prepare_request
-        job_dir = (self.job_root / job_id).resolve()
-        if not job_dir.is_relative_to(self.job_root.resolve()):
+        resolved_dir = workspace_dir.resolve()
+        if not resolved_dir.is_relative_to(self.job_root.resolve()):
             raise StoreError("INVALID_WORKSPACE", "job workspace escaped its root")
-        input_dir = job_dir / "input"
+        input_dir = resolved_dir / "input"
         input_dir.mkdir()
         from g3.creative_images import freeze_images
         from g3.music_assets import freeze as freeze_music
@@ -271,6 +302,7 @@ class JobStore:
         source_path = input_dir / "source.txt"
         tmp_path = input_dir / "source.txt.tmp"
         raw = source_text.encode("utf-8")
+        source_sha = sha256_bytes(raw)
         with tmp_path.open("xb") as stream:
             stream.write(raw)
             stream.flush()
@@ -282,37 +314,41 @@ class JobStore:
             document_root.mkdir()
             metadata = {**input_document["metadata"],
                         "source_edited": source_text != input_document["text"],
-                        "submitted_source_sha256": sha256_bytes(raw)}
+                        "submitted_source_sha256": source_sha}
             (document_root / f"original.{metadata['format']}").write_bytes(input_document["raw"])
             (document_root / "extracted.txt").write_text(input_document["text"], encoding="utf-8")
             (document_root / "document.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
             request_without_source["input_document"] = metadata
         input_json = input_dir / "input.json"
-        input_json.write_text(json.dumps({**request_without_source, "source_sha256": sha256_bytes(raw)},
+        input_json.write_text(json.dumps({**request_without_source, "source_sha256": source_sha},
                                          ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        now = utc_now()
-        # job_dir is resolved (the jobs folder may be a symlink to another disk), so build the stored path from the
-        # unresolved root instead of taking it relative to data_dir
+        # workspace_dir may live behind a symlink to another disk, so build the stored path from the
+        # unresolved root instead of taking it relative to data_dir.
         source_rel = (self.job_root.relative_to(self.data_dir) / job_id / "input" / "source.txt").as_posix()
+        return {"request": request, "source_rel": source_rel, "source_sha": source_sha, "source_chars": len(source_text)}
+
+    def _insert_job_row(self, conn: sqlite3.Connection, job_id: str, prepared: dict,
+                        *, key: str | None, fingerprint: str) -> None:
+        request = prepared["request"]
+        now = utc_now()
         conn.execute("""INSERT INTO jobs
                     (job_id,title,source_rel_path,source_sha256,source_char_count,target_duration_sec,theme,voice_id,
-                     status,active_stage,created_at,updated_at,operation_type,parent_job_id,parent_attempt_no,scene_id,prompt_extra,video_form,duration_mode)
-                    VALUES(?,?,?,?,?,?,?,?, 'QUEUED','PLAN',?,?,?,?,?,?,?,?,?)""",
-                    (job_id, request["title"], source_rel, sha256_bytes(raw), len(source_text),
+                     status,active_stage,created_at,updated_at,operation_type,parent_job_id,parent_attempt_no,
+                     scene_id,prompt_extra,video_form,duration_mode,creative_intent_json,revision_mode,video_speed,
+                     input_mode,background_music_json,production_plan_json,production_recipe_json,
+                     idempotency_key,request_sha256)
+                    VALUES(?,?,?,?,?,?,?,?, 'QUEUED','PLAN',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (job_id, request["title"], prepared["source_rel"], prepared["source_sha"], prepared["source_chars"],
                      request["target_duration_sec"], request["theme"], request["voice_id"], now, now,
                      request.get("operation_type", "generate"), request.get("parent_job_id"),
                      request.get("parent_attempt_no"), request.get("scene_id"), request.get("prompt_extra", ""),
-                     request.get("video_form", "knowledge_cards"), request.get("duration_mode", "fixed")))
-        conn.execute("UPDATE jobs SET creative_intent_json=?,revision_mode=?,video_speed=?,input_mode=? WHERE job_id=?",
-                             (json.dumps(request.get("creative_intent", {}), ensure_ascii=False), request.get("revision_mode"),
-                              request.get("video_speed",1), request.get("input_mode", "material"), job_id))
-        conn.execute("UPDATE jobs SET background_music_json=? WHERE job_id=?",
-                     (json.dumps(request["background_music_resolved"], ensure_ascii=False) if request.get("background_music_resolved") else None, job_id))
-        conn.execute("UPDATE jobs SET production_plan_json=? WHERE job_id=?",
-                     (json.dumps(request["production_plan"], ensure_ascii=False), job_id))
-        conn.execute("UPDATE jobs SET production_recipe_json=? WHERE job_id=?",
-                             (json.dumps(request["production_recipe_resolved"], ensure_ascii=False)
-                              if request.get("production_recipe_resolved") else None, job_id))
+                     request.get("video_form", "knowledge_cards"), request.get("duration_mode", "fixed"),
+                     json.dumps(request.get("creative_intent", {}), ensure_ascii=False), request.get("revision_mode"),
+                     request.get("video_speed", 1), request.get("input_mode", "material"),
+                     json.dumps(request["background_music_resolved"], ensure_ascii=False) if request.get("background_music_resolved") else None,
+                     json.dumps(request["production_plan"], ensure_ascii=False),
+                     json.dumps(request["production_recipe_resolved"], ensure_ascii=False) if request.get("production_recipe_resolved") else None,
+                     key, fingerprint))
 
     def editable_content(self, job_id: str, *, include_episode: bool = False) -> dict:
         job = self.get_job(job_id)
@@ -339,7 +375,7 @@ class JobStore:
         keys = ("target_duration_sec", "duration_mode", "theme", "voice_id", "video_form", "use_draw_things", "video_speed")
         options = {key: saved.get(key, job.get(key)) for key in keys}
         options["use_draw_things"] = saved.get("use_draw_things", False)
-        for key in ("package", "packaging", "packaging_resolved", "sources", "production_recipe", "production_recipe_resolved", "production_plan", "production_mode", "visual_style", "production_context", "content_notices", "visual_storytelling", "slideshow_images", "image_materials", "slideshow_images_resolved", "background_music", "background_music_resolved", "brand", "brand_resolved"):
+        for key in PRESERVED_OPTION_KEYS:
             if saved.get(key) is not None:
                 options[key] = saved[key]
         # Screen/media revisions retain chapters; edited scripts may reorganize
@@ -410,7 +446,7 @@ class JobStore:
             "scene_id": scene_id,
             "prompt_extra": prompt_extra,
         }
-        for key in ("package", "packaging", "packaging_resolved", "sources", "production_recipe", "production_recipe_resolved", "production_plan", "production_mode", "visual_style", "production_context", "content_notices", "visual_storytelling", "slideshow_images", "image_materials", "slideshow_images_resolved", "background_music", "background_music_resolved", "brand", "brand_resolved"):
+        for key in PRESERVED_OPTION_KEYS:
             if input_payload.get(key) is not None:
                 request[key] = input_payload[key]
         return self.create_job(job_id, request)
@@ -438,6 +474,14 @@ class JobStore:
         return {"attempt_root": attempt_root, "fixture_root": fixture_root, "artifacts": artifact_paths}
 
     def claim_next(self) -> dict | None:
+        # Fast read-only check avoids acquiring a BEGIN IMMEDIATE write lock on every idle poll.
+        probe = self._connect()
+        try:
+            has_queued = probe.execute("SELECT 1 FROM jobs WHERE status='QUEUED' LIMIT 1").fetchone()
+        finally:
+            probe.close()
+        if has_queued is None:
+            return None
         with self._transaction() as conn:
             try:
                 self._require_storage()
@@ -495,8 +539,8 @@ class JobStore:
             active = next((item for item in STAGES if states.get(item) == "FAILED"), None)
             active = active or next((item for item in STAGES if states.get(item) == "RUNNING"), None)
             if active:
-                conn.execute("UPDATE jobs SET active_stage=?,updated_at=?,version=version+1 WHERE job_id=? AND status='RUNNING'",
-                             (active, now, job_id))
+                conn.execute("UPDATE jobs SET active_stage=?,updated_at=?,version=version+1 WHERE job_id=? AND status='RUNNING' AND attempt_count=?",
+                             (active, now, job_id, attempt_no))
 
     def request_cancel(self, job_id: str) -> dict:
         with self._transaction() as conn:
@@ -510,8 +554,8 @@ class JobStore:
             elif row["status"] == "RUNNING":
                 conn.execute("UPDATE jobs SET cancel_requested=1,updated_at=?,version=version+1 WHERE job_id=? AND status='RUNNING'",
                              (utc_now(), job_id))
-            elif row["status"] not in TERMINAL_STATES:
-                raise StoreError("INVALID_STATE", "job cannot be cancelled in its current state")
+            else:
+                raise StoreError("INVALID_STATE", "只有等待或运行中的任务可以取消。")
         return self.get_job(job_id)
 
     def cancel_requested(self, job_id: str) -> bool:
@@ -525,12 +569,21 @@ class JobStore:
     def mark_cancelled(self, job_id: str, attempt_no: int) -> None:
         now = utc_now()
         with self._transaction() as conn:
-            conn.execute("UPDATE stages SET status='CANCELLED',completed_at=? WHERE job_id=? AND attempt_no=? AND status IN ('RUNNING','PENDING')",
-                         (now, job_id, attempt_no))
-            conn.execute("UPDATE attempts SET status='CANCELLED',completed_at=?,runner_pid=NULL WHERE job_id=? AND attempt_no=?",
-                         (now, job_id, attempt_no))
-            conn.execute("UPDATE jobs SET status='CANCELLED',active_stage=NULL,cancel_requested=0,updated_at=?,version=version+1 WHERE job_id=?",
-                         (now, job_id))
+            self._cancel_attempt(conn, job_id, attempt_no, now)
+
+    @staticmethod
+    def _cancel_attempt(conn: sqlite3.Connection, job_id: str, attempt_no: int, now: str) -> None:
+        row = conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND status='RUNNING' AND attempt_count=?",
+                           (job_id, attempt_no)).fetchone()
+        if row is None:
+            return
+        conn.execute("UPDATE stages SET status='CANCELLED',completed_at=? WHERE job_id=? AND attempt_no=? AND status IN ('RUNNING','PENDING')",
+                     (now, job_id, attempt_no))
+        conn.execute("UPDATE attempts SET status='CANCELLED',completed_at=?,runner_pid=NULL WHERE job_id=? AND attempt_no=?",
+                     (now, job_id, attempt_no))
+        conn.execute("""UPDATE jobs SET status='CANCELLED',active_stage=NULL,cancel_requested=0,
+            retryable=0,error_code=NULL,error_message=NULL,updated_at=?,version=version+1 WHERE job_id=? AND status='RUNNING' AND attempt_count=?""",
+                     (now, job_id, attempt_no))
 
     def retry(self, job_id: str) -> dict:
         with self._transaction() as conn:
@@ -548,6 +601,13 @@ class JobStore:
                     error_message: str, retryable: bool) -> None:
         now = utc_now()
         with self._transaction() as conn:
+            job = conn.execute("SELECT cancel_requested FROM jobs WHERE job_id=? AND status='RUNNING' AND attempt_count=?",
+                               (job_id, attempt_no)).fetchone()
+            if job is None:
+                return
+            if job["cancel_requested"]:
+                self._cancel_attempt(conn, job_id, attempt_no, now)
+                return
             if stage in STAGES:
                 conn.execute("UPDATE stages SET status='FAILED',completed_at=?,error_code=?,error_message=? WHERE job_id=? AND attempt_no=? AND stage=?",
                              (now, error_code, error_message[:500], job_id, attempt_no, stage))
@@ -564,18 +624,14 @@ class JobStore:
     def mark_completed(self, job_id: str, attempt_no: int, artifacts: list[dict]) -> bool:
         now = utc_now()
         with self._transaction() as conn:
-            job = conn.execute("SELECT cancel_requested FROM jobs WHERE job_id=? AND status='RUNNING'", (job_id,)).fetchone()
+            job = conn.execute("SELECT cancel_requested FROM jobs WHERE job_id=? AND status='RUNNING' AND attempt_count=?",
+                               (job_id, attempt_no)).fetchone()
             if job is None:
                 return False
             if job["cancel_requested"]:
-                conn.execute("UPDATE stages SET status='CANCELLED',completed_at=? WHERE job_id=? AND attempt_no=? AND status IN ('RUNNING','PENDING')",
-                             (now, job_id, attempt_no))
-                conn.execute("UPDATE attempts SET status='CANCELLED',completed_at=?,runner_pid=NULL WHERE job_id=? AND attempt_no=?",
-                             (now, job_id, attempt_no))
-                conn.execute("UPDATE jobs SET status='CANCELLED',active_stage=NULL,cancel_requested=0,updated_at=?,version=version+1 WHERE job_id=?",
-                             (now, job_id))
+                self._cancel_attempt(conn, job_id, attempt_no, now)
                 return False
-            conn.execute("UPDATE stages SET status='SUCCEEDED',completed_at=? WHERE job_id=? AND attempt_no=? AND stage='QUALITY_CHECK'",
+            conn.execute("UPDATE stages SET status='SUCCEEDED',completed_at=? WHERE job_id=? AND attempt_no=? AND stage='QUALITY_CHECK' AND status IN ('PENDING','RUNNING')",
                          (now, job_id, attempt_no))
             conn.execute("UPDATE stages SET status='SKIPPED',completed_at=? WHERE job_id=? AND attempt_no=? AND stage IN ('PACKAGE','AUDIO_MIX') AND status IN ('PENDING','RUNNING')",
                          (now, job_id, attempt_no))
@@ -588,8 +644,8 @@ class JobStore:
                     (job_id, attempt_no, artifact["name"], artifact["relative_path"], artifact["content_type"],
                      artifact["sha256"], artifact["bytes"], now))
             conn.execute("""UPDATE jobs SET status='COMPLETED',active_stage='COMPLETE',cancel_requested=0,
-                error_code=NULL,error_message=NULL,retryable=0,updated_at=?,version=version+1 WHERE job_id=?""",
-                (now, job_id))
+                error_code=NULL,error_message=NULL,retryable=0,updated_at=?,version=version+1 WHERE job_id=? AND status='RUNNING' AND attempt_count=?""",
+                (now, job_id, attempt_no))
             return True
 
     def recover_running(self) -> list[dict]:
@@ -707,7 +763,10 @@ class JobStore:
             row = conn.execute("SELECT source_rel_path FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if row is None:
                 raise StoreError("JOB_NOT_FOUND", "job not found")
-            path = (self.data_dir / row["source_rel_path"]).resolve(strict=True)
+            try:
+                path = (self.data_dir / row["source_rel_path"]).resolve(strict=True)
+            except OSError as exc:
+                raise StoreError("JOB_INPUT_INVALID", "original job source is unavailable") from exc
             if not path.is_relative_to((self.job_root / job_id).resolve()):
                 raise StoreError("INVALID_WORKSPACE", "source path escaped job workspace")
             return path
@@ -763,10 +822,19 @@ class JobStore:
                 candidate = candidate / part
                 if candidate.is_symlink():
                     raise StoreError("INVALID_ARTIFACT_PATH", "artifact path contains a symbolic link")
-            path = candidate.resolve(strict=True)
+            try:
+                path = candidate.resolve(strict=True)
+            except FileNotFoundError as exc:
+                raise StoreError("ARTIFACT_NOT_FOUND", "artifact file is missing") from exc
+            except OSError as exc:
+                raise StoreError("INVALID_ARTIFACT_PATH", "artifact path cannot be read") from exc
             if not path.is_relative_to(workspace) or not path.is_file():
                 raise StoreError("INVALID_ARTIFACT_PATH", "artifact path is outside the job attempt workspace")
-            if artifact_digest(path) != item["sha256"]:
+            try:
+                actual_digest = artifact_digest(path)
+            except OSError as exc:
+                raise StoreError("ARTIFACT_HASH_MISMATCH", "artifact could not be verified") from exc
+            if actual_digest != item["sha256"]:
                 raise StoreError("ARTIFACT_HASH_MISMATCH", "artifact integrity check failed")
             return path, dict(item)
         finally:

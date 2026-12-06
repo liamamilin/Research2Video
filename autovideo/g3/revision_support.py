@@ -77,21 +77,35 @@ def create_revision(store,jid,request,kind):
 def preview(store,settings,jid,sid):
     # Only registered video and IR are needed for read-only preview.
     # The scene times in the IR are content times, so frames come from the content-only video when packaged.
-    try:video,_=store.artifact_path(jid,'content.mp4')
-    except StoreError:video,_=store.artifact_path(jid,'video.mp4')
+    try:
+        video,_=store.artifact_path(jid,'content.mp4')
+    except StoreError as exc:
+        if exc.code != 'ARTIFACT_NOT_FOUND':
+            raise
+        video,_=store.artifact_path(jid,'video.mp4')
     ir_path,_=store.artifact_path(jid,'video-ir.json')
     ir=json.loads(ir_path.read_text());scene=next((s for s in ir['scenes'] if s['id']==sid),None)
     if scene is None:raise StoreError('SCENE_NOT_FOUND','场景不存在。')
     UUID(jid)
     if not __import__('re').fullmatch(r'[a-z][a-z0-9_]{0,47}',sid):raise StoreError('SCENE_NOT_FOUND','场景不存在。')
-    root=store.job_root/jid/'previews';root.mkdir(exist_ok=True)
+    root=store.job_root/jid/'previews'
+    if root.is_symlink():raise StoreError('PREVIEW_INVALID','预览路径无效。')
+    root.mkdir(exist_ok=True)
     target=root/(sid+'.png')
     if target.is_symlink():raise StoreError('PREVIEW_INVALID','预览路径无效。')
     if not target.exists():
         segments={s['id']:s for s in ir['narration']['segments']};cues=[]
         for b in scene['beats']:
             t=b['trigger'];cues.append(segments[t['segment_id']][t['boundary']+'_ms']+t['offset_ms'])
-        time=min(scene['start_ms']+scene['duration_ms']-34,max(cues,default=scene['start_ms'])+400)/1000
-        result=subprocess.run([str(settings.ffmpeg),'-nostdin','-v','error','-ss',str(time),'-i',str(video),'-frames:v','1','-vf','scale=640:-1','-y',str(target)],capture_output=True,timeout=30)
-        if result.returncode:raise StoreError('PREVIEW_FAILED','暂时无法提取场景预览。')
+        sample_sec=max(0.0, min(scene['start_ms']+scene['duration_ms']-34,max(cues,default=scene['start_ms'])+400)/1000)
+        tmp=root/f"{sid}.{uuid4().hex}.tmp.png"
+        try:
+            result=subprocess.run([str(settings.ffmpeg),'-nostdin','-v','error','-ss',str(sample_sec),'-i',str(video),'-frames:v','1','-vf','scale=640:-1','-y',str(tmp)],capture_output=True,timeout=30)
+            if result.returncode or not tmp.is_file() or tmp.stat().st_size == 0:
+                raise StoreError('PREVIEW_FAILED','暂时无法提取场景预览。')
+            __import__('os').replace(tmp, target)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise StoreError('PREVIEW_FAILED','暂时无法提取场景预览。') from exc
+        finally:
+            tmp.unlink(missing_ok=True)
     return target

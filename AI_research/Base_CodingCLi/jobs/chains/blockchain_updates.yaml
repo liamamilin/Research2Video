@@ -1,0 +1,18 @@
+name: 区块链动态 · 资讯速览（v2）
+domain: 区块链动态
+topic: |
+  近 48 小时区块链与 Web3 实质进展（公链与 L2 协议升级/扩容/ZK/账户抽象、稳定币与 RWA 落地及机构 ETF、美/欧/港/新等全球监管合规政策、链上安全事故与漏洞复盘）。
+  入选要求：有一手官方公告、EIP/GitHub 提案、监管文件、链上安全审计报告或权威主流媒体报道。
+  严格合规与排除红线（绝不入选）：纯币价涨跌播报、K 线走势预测、短期价格喊单与“百倍币/暴富”叙事、山寨币/Meme 币炒作、空投撸毛教程、交易所拉新返佣或诱导开户/买卖内容、未经证实的社区八卦。
+enabled: true
+language: zh
+research_mode: news_scan_v1
+collection_days: 2
+schedule:
+  type: manual
+runtime:
+  timeout_seconds: 2400
+  v2_scan_timeout_seconds: 900
+  skip_if_running: true
+prompt: "v2 news_scan_v1 统一广度扫描（由 core/research_v2.py 执行）"
+output: output/chains/blockchain_updates/{date}.md

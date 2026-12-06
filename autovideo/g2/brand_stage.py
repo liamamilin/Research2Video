@@ -7,56 +7,145 @@ from pathlib import Path
 from g2.branding import BrandError, frozen_input
 
 FONT = "/System/Library/Fonts/Hiragino Sans GB.ttc"
+SERIF_FONT = "/System/Library/Fonts/Supplemental/Songti.ttc"
+
+
+def _adapt_logo_for_dark(image):
+    import numpy as np
+    from PIL import Image
+
+    arr = np.array(image.convert("RGBA"), dtype=np.float32)
+    r, g, b, a = arr[..., 0], arr[..., 1], arr[..., 2], arr[..., 3]
+    chroma = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    neutral = (chroma < 38) & (a > 0)
+    t = np.clip(255.0 - lum, 0, 255) / 255.0
+    nr = np.where(neutral, 72.0 + t * (242.0 - 72.0), r)
+    ng = np.where(neutral, 69.0 + t * (238.0 - 69.0), g)
+    nb = np.where(neutral, 64.0 + t * (230.0 - 64.0), b)
+    accent = (~neutral) & (a > 0)
+    nr = np.where(accent, np.clip(nr * 1.12 + 12, 0, 255), nr)
+    ng = np.where(accent, np.clip(ng * 1.12 + 10, 0, 255), ng)
+    nb = np.where(accent, np.clip(nb * 1.08 + 8, 0, 255), nb)
+    return Image.fromarray(np.stack([nr, ng, nb, a], axis=-1).clip(0, 255).astype(np.uint8), "RGBA")
+
+
+def _brighten_hex(color: str, factor: float = 0.32) -> str:
+    channels = [min(255, round(int(color[i:i+2], 16) + (255 - int(color[i:i+2], 16)) * factor))
+                for i in (1, 3, 5)]
+    return "#" + "".join(f"{c:02x}" for c in channels)
+
+
+def _blend_hex(fg: str, bg: str, amount: float) -> str:
+    channels = [round(int(fg[i:i+2], 16) * amount + int(bg[i:i+2], 16) * (1 - amount))
+                for i in (1, 3, 5)]
+    return "#" + "".join(f"{c:02x}" for c in channels)
 
 
 def artwork(config: dict, folder: Path, assets: Path, label: str = "") -> tuple[Path, Path]:
     from PIL import Image, ImageDraw, ImageFont
-    def font(text, maximum, width):
-        for size in range(maximum, 15, -1):
-            face = ImageFont.truetype(FONT, size)
-            if face.getlength(text) <= width:
+    def font(text, maximum, width, *, serif: bool = False, tracking: float = 0.0):
+        face_path = SERIF_FONT if serif and Path(SERIF_FONT).is_file() else FONT
+        for size in range(maximum, 12, -1):
+            face = ImageFont.truetype(face_path, size)
+            total = sum(face.getlength(ch) for ch in text) + tracking * max(0, len(text) - 1)
+            if total <= width:
                 return face
-        return ImageFont.truetype(FONT, 16)
+        return ImageFont.truetype(face_path, 12)
+
+    def draw_tracked_right(draw, right_x, y, text, face, fill, tracking: float = 0.0):
+        widths = [face.getlength(ch) for ch in text]
+        total = sum(widths) + tracking * max(0, len(text) - 1)
+        cx = right_x - total
+        for ch, w in zip(text, widths):
+            draw.text((cx, y), ch, font=face, fill=fill, anchor="lm")
+            cx += w + tracking
+        return total
 
     logo = None
     if config["assets"].get("logo"):
         with Image.open(assets / config["assets"]["logo"]["file"]) as image:
             logo = image.convert("RGBA")
-    corner = Image.new("RGBA", (520, 76))
-    draw = ImageDraw.Draw(corner)
-    draw.rounded_rectangle((0, 0, 520, 76), 18, fill=config["background"] + "ef")
-    if logo:
-        mark = logo.copy(); mark.thumbnail((48, 48))
-        corner.alpha_composite(mark, (18 + (48-mark.width)//2, (76-mark.height)//2))
-    else:
-        draw.rounded_rectangle((22, 23, 50, 51), 7, fill=config["accent"])
+
     subtitle = config["tagline"] if config.get("corner_tagline") and config["tagline"] else label
-    face = font(config["name"], 26 if subtitle else 28, 426)
-    draw.text((80, 27 if subtitle else 38), config["name"], font=face, fill=config["text"], anchor="lm")
-    if subtitle:
-        face = font(subtitle, 18, 426)
-        # Keep the full slogan on the end card; shorten only a crowded corner.
-        if face.getlength(subtitle) > 426:
-            while face.getlength(subtitle + "…") > 426:
-                subtitle = subtitle[:-1]
-            subtitle += "…"
-        draw.text((80, 57), subtitle, font=face, fill=config["accent"], anchor="lm")
-    corner_path = folder / "corner.png"; corner.save(corner_path)
+    max_text_w = 436
+    is_ascii_brand = config["name"].isascii()
+    tracking = 2.4 if is_ascii_brand else 1.0
+    name_face = font(config["name"], 22 if subtitle else 25, max_text_w, serif=True, tracking=tracking)
+    sub_face = font(subtitle, 14, max_text_w, serif=True) if subtitle else None
+    if subtitle and sub_face and sub_face.getlength(subtitle) > max_text_w:
+        while sub_face.getlength(subtitle + "…") > max_text_w and len(subtitle) > 1:
+            subtitle = subtitle[:-1]
+        subtitle += "…"
+
+    def render_corner(dark: bool) -> Image.Image:
+        canvas = Image.new("RGBA", (520, 76), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        if dark:
+            name_fill = "#F4F0E8ee"
+            sub_fill = "#BDB5A8d0"
+            dot_fill = _brighten_hex(config["accent"], 0.30) + "e0"
+            rule_fill = "#F4F0E833"
+            mark_src = _adapt_logo_for_dark(logo) if logo else None
+        else:
+            name_fill = config["text"] + "ee"
+            sub_fill = _blend_hex(config["text"], config["background"], 0.72) + "d4"
+            dot_fill = config["accent"] + "e0"
+            rule_fill = config["text"] + "2b"
+            mark_src = logo
+        # Pure transparent editorial masthead flush right to x=520: right-aligned wordmark | hairline | logo
+        if mark_src:
+            mark = mark_src.copy()
+            mark.thumbnail((36, 36), Image.Resampling.LANCZOS)
+            logo_x = 520 - mark.width
+            logo_y = (76 - mark.height) // 2
+            canvas.alpha_composite(mark, (logo_x, logo_y))
+            rule_x = logo_x - 14
+        else:
+            logo_x = 520 - 28
+            draw.rounded_rectangle((logo_x, 24, 520, 52), 6, fill=dot_fill)
+            rule_x = logo_x - 14
+        draw.line((rule_x, 20, rule_x, 56), fill=rule_fill, width=1)
+        text_right = rule_x - 14
+        draw_tracked_right(draw, text_right, 26 if subtitle else 38, config["name"], name_face, name_fill, tracking=tracking)
+        if subtitle and sub_face:
+            if " · " in subtitle:
+                left_part, right_part = subtitle.split(" · ", 1)
+                sep = " · "
+                sub_w = sub_face.getlength(subtitle)
+                sx = text_right - sub_w
+                draw.text((sx, 50), left_part, font=sub_face, fill=sub_fill, anchor="lm")
+                sx += sub_face.getlength(left_part)
+                draw.text((sx, 50), sep, font=sub_face, fill=dot_fill, anchor="lm")
+                sx += sub_face.getlength(sep)
+                draw.text((sx, 50), right_part, font=sub_face, fill=sub_fill, anchor="lm")
+            else:
+                draw.text((text_right, 50), subtitle, font=sub_face, fill=sub_fill, anchor="rm")
+        return canvas
+
+    corner_path = folder / "corner.png"
+    render_corner(dark=False).save(corner_path)
+    render_corner(dark=True).save(folder / "corner_dark.png")
+
     tail = Image.new("RGBA", (1920, 1080), config["background"])
     draw = ImageDraw.Draw(tail)
-    draw.line((860, 300, 1060, 300), fill=config["accent"], width=5)
+    frame_color = _blend_hex(config["text"], config["background"], 0.12)
+    divider_color = _blend_hex(config["text"], config["background"], 0.24)
+    draw.rounded_rectangle((72, 72, 1848, 1008), 24, outline=frame_color, width=2)
+    draw.line((918, 286, 1002, 286), fill=config["accent"], width=4)
     if logo:
-        mark = logo.copy(); mark.thumbnail((136, 136))
-        tail.alpha_composite(mark, ((1920-mark.width)//2, 350+(136-mark.height)//2))
+        mark = logo.copy(); mark.thumbnail((132, 132))
+        tail.alpha_composite(mark, ((1920-mark.width)//2, 338+(132-mark.height)//2))
     else:
-        draw.rounded_rectangle((916, 372, 1004, 460), 22, fill=config["accent"])
-    draw.text((960, 565), config["name"], font=font(config["name"], 82, 1560), fill=config["text"], anchor="mm")
-    draw.text((960, 690), config["tagline"], font=font(config["tagline"], 42, 1450), fill=config["text"], anchor="mm")
+        draw.rounded_rectangle((916, 360, 1004, 448), 22, fill=config["accent"])
+    draw.text((960, 556), config["name"], font=font(config["name"], 76, 1520, serif=True), fill=config["text"], anchor="mm")
+    draw.line((936, 624, 984, 624), fill=divider_color, width=1)
+    draw.text((960, 684), config["tagline"], font=font(config["tagline"], 38, 1420, serif=True), fill=config["accent"], anchor="mm")
     tail_path = folder / "outro.png"; tail.convert("RGB").save(tail_path)
     if config.get("intro_seconds", 0):
         head = Image.new("RGBA", (1920, 1080), config["background"])
         draw = ImageDraw.Draw(head)
-        face = font(config["name"], 96, 1320)
+        face = font(config["name"], 92, 1320, serif=True)
         left = round((1920 - 188 - face.getlength(config["name"]))/2)
         if logo:
             mark = logo.copy(); mark.thumbnail((144, 144))
@@ -147,17 +236,34 @@ def build(runner, ffmpeg: Path, ffprobe: Path, request: dict, input_dir: Path,
                     "[ah][a0][a1]concat=n=3:v=0:a=1[a]") if intro_frames else "[a0][a1]concat=n=2:v=0:a=1[a]"
     extra_inputs = (["-loop", "1", "-framerate", "30", "-i", output_dir / "intro.png", "-i", output_dir / "intro.wav"] if intro_frames else [])
     cta_filters = ""
+    cta_count = 0
     if cta_frames:
         cta_filters = brand_cta.filters(6 if intro_frames else 4, cta_frames, config)
         for path in brand_cta.artwork(config, output_dir, FONT):
             extra_inputs.extend(["-loop", "1", "-framerate", "30", "-i", path])
+            cta_count += 1
+    corner_dark = corner.parent / "corner_dark.png"
+    dark_idx = 4 + (2 if intro_frames else 0) + cta_count
+    extra_inputs.extend(["-loop", "1", "-framerate", "30", "-i", corner_dark])
     reveal = config.get("corner_reveal_seconds", 0)
     layout = (request.get("production_plan") or {}).get("brand_layout") or {"right": 48, "top": 36}
     right, top = layout["right"], layout["top"]
-    corner_filters = (f"[1:v]fps=30,format=rgba,fade=t=in:st=0:d={reveal}:alpha=1[corner];"
-                      f"[content][corner]overlay=x='W-w-{right}+24*(1-min(t/{reveal},1))':y={top}:shortest=1[body];") if reveal else f"[content][1:v]overlay=x=W-w-{right}:y={top}:shortest=1[body];"
+    crop_x = max(0, 1920 - 520 - int(right))
+    crop_y = max(0, int(top))
+    fade_suffix = f",fade=t=in:st=0:d={reveal}:alpha=1" if reveal else ""
+    overlay_x = f"'W-w-{right}+24*(1-min(t/{reveal},1))'" if reveal else f"W-w-{right}"
+    corner_filters = (
+        f"[corner_probe]crop=520:76:{crop_x}:{crop_y},scale=1:1:flags=area,format=gray,"
+        f"lut=y='clip((val-105)*4,0,255)',split=2[cm_rgb][cm_a];"
+        f"[cm_rgb]format=rgba[cm_rgba];"
+        f"[cm_rgba][cm_a]alphamerge,scale=520:76:flags=neighbor[corner_mask];"
+        f"[{dark_idx}:v]fps=30,format=rgba[corner_d];"
+        f"[1:v]fps=30,format=rgba[corner_l];"
+        f"[corner_d][corner_l][corner_mask]maskedmerge{fade_suffix}[corner];"
+        f"[content][corner]overlay=x={overlay_x}:y={top}:shortest=1[body];"
+    )
     filters = (
-        "[0:v]setpts=PTS-STARTPTS[content];"
+        "[0:v]setpts=PTS-STARTPTS,split=2[content][corner_probe];"
         + corner_filters +
         f"[2:v]fps=30,trim=end_frame={brand_card_frames},setpts=PTS-STARTPTS,"
         f"format=yuv420p,fade=t=in:st=0:d=0.25:color=0x{config['background'][1:]}"

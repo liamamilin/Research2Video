@@ -4,14 +4,14 @@
 
 30 分钟空闲退出的只是启动器 applet，服务进程原本会继续运行，所以 URL 平时不会
 因为空闲而失效。真正让收藏的 URL 失效的是：机器重启、服务崩溃、或 applet 的
-`stopStaleServer` 回收了无响应的进程 —— 此时没有任何进程监听 8765，浏览器直接
+`stopStaleServer` 回收了无响应的进程 —— 此时没有任何进程监听对外端口（当前 `config/web.yaml` 为 `8775`，早期默认为 `8765`），浏览器直接
 连接被拒，而浏览器本身无法把应用拉起来。
 
 网关补上这一段：**它常驻占住对外端口，把应用当作按需启动的子进程。**
 
 ```
-浏览器 / 手机 ──▶ 网关 :8765 ──▶ 应用 :8766（仅 127.0.0.1）
-                      │
+浏览器 / 手机 ──▶ 网关 :8775 ──▶ 应用 :8766（仅 127.0.0.1，run_web.py serve）
+                      │                └── 独立后台 Worker（run_web.py worker --parent-pid）
                       └── 应用不在？拉起它，显示「启动中」，就绪后继续
 ```
 
@@ -19,7 +19,9 @@
 
 | 部件 | 位置 | 职责 |
 |------|------|------|
-| 网关进程 | `scripts/gateway.py` | 占住对外端口、反向代理、按需拉起应用 |
+| 网关进程 | `scripts/gateway.py` | 占住对外端口（默认 `config/web.yaml` 的 `server.port=8775`）、反向代理、按需拉起应用 |
+| Web 应用进程 | `run_web.py serve` | 监听 `127.0.0.1:8766`，仅承载 HTTP/SSE 与轻量 `assistant-batches` |
+| 后台 Worker 进程 | `web/worker.py`（`run_web.py worker`） | 由 `run_web.py serve` 自动派生并随主进程退出，独立运行平台、自动生产、归档与分析循环，避免争抢 Web 进程 GIL（`AREC_EXTERNAL_WORKER=0` 或 `--in-process-workers` 可回退单进程） |
 | 配置 | `config/web.yaml` 的 `gateway` 段 | 开关、内部端口、局域网开关 |
 | 常驻 | `scripts/launchd/com.arec.gateway.plist` | `KeepAlive` + `RunAtLoad`，开机自启 |
 | 安装 | `bash scripts/install_launchd.sh` | 仅在 `gateway.enabled: true` 时安装 |
@@ -105,7 +107,7 @@ python scripts/maintenance.py --dry-run
 
 ```bash
 python scripts/gateway.py --status   # 只报告状态，不监听
-curl -s http://127.0.0.1:8765/__gateway/status
+curl -s http://127.0.0.1:8775/__gateway/status
 launchctl print gui/$(id -u)/com.arec.gateway | head -20
 tail -f logs/gateway.log logs/gateway.err.log logs/gateway_app.log
 ```

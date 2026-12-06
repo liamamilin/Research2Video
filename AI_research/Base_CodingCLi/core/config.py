@@ -5,6 +5,7 @@ Loads system.yaml and job YAML files (flat or nested).
 
 import os
 import logging
+import threading
 import yaml
 from typing import Optional
 
@@ -14,6 +15,71 @@ logger = logging.getLogger(__name__)
 
 # Directories to skip during job discovery
 _SKIP_DIRS = {"_templates", "__pycache__", ".git", "node_modules"}
+
+_JOB_INDEX_LOCK = threading.Lock()
+# jobs_root -> (file_sig_tuple, exact_set, basename_map, name_lower_map)
+_JOB_INDEX_CACHE: dict[str, tuple[tuple, set[str], dict[str, str], dict[str, str]]] = {}
+# file_path -> ((mtime_ns, size), lower_name)
+_JOB_NAME_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
+
+
+def _job_file_lower_name(file_path: str, mtime_ns: int, size: int) -> str:
+    sig = (mtime_ns, size)
+    cached = _JOB_NAME_CACHE.get(file_path)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    lower_name = ""
+    try:
+        with open(file_path, "r", encoding="utf-8") as fh:
+            data = load_yaml(fh) or {}
+        if isinstance(data, dict):
+            file_job_name = data.get("name", "")
+            if isinstance(file_job_name, str):
+                lower_name = file_job_name.lower()
+    except Exception:
+        pass
+    _JOB_NAME_CACHE[file_path] = (sig, lower_name)
+    return lower_name
+
+
+def _job_index(jobs_root: str) -> tuple[set[str], dict[str, str], dict[str, str]]:
+    if not os.path.isdir(jobs_root):
+        return set(), {}, {}
+    sig_entries: list[tuple[str, int, int]] = []
+    discovered: list[tuple[str, str, str, int, int]] = []
+    for root, dirs, files in os.walk(jobs_root):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith("_")]
+        for fn in files:
+            if not fn.endswith((".yaml", ".yml")):
+                continue
+            file_path = os.path.join(root, fn)
+            try:
+                st = os.stat(file_path)
+            except OSError:
+                continue
+            rel = os.path.relpath(file_path, jobs_root)
+            rel_no_ext = rel.rsplit(".", 1)[0]
+            base = fn.rsplit(".", 1)[0]
+            sig_entries.append((rel, st.st_mtime_ns, st.st_size))
+            discovered.append((file_path, rel_no_ext, base, st.st_mtime_ns, st.st_size))
+    sig_entries.sort()
+    sig = tuple(sig_entries)
+    with _JOB_INDEX_LOCK:
+        cached = _JOB_INDEX_CACHE.get(jobs_root)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2], cached[3]
+    exact: set[str] = set()
+    by_base: dict[str, str] = {}
+    by_name: dict[str, str] = {}
+    for file_path, rel_no_ext, base, mtime_ns, size in discovered:
+        exact.add(rel_no_ext)
+        by_base.setdefault(base, rel_no_ext)
+        lower_name = _job_file_lower_name(file_path, mtime_ns, size)
+        if lower_name:
+            by_name.setdefault(lower_name, rel_no_ext)
+    with _JOB_INDEX_LOCK:
+        _JOB_INDEX_CACHE[jobs_root] = (sig, exact, by_base, by_name)
+    return exact, by_base, by_name
 
 
 def load_system_config(config_dir: str = "config") -> dict:
@@ -69,33 +135,16 @@ def _find_job_path(jobs_dir: str, job_name: str) -> Optional[str]:
     if os.path.isfile(candidate_yml) and _within(candidate_yml):
         return job_name
 
-    # Recursive search by basename (for backward compat: "ai_monitoring" → find anywhere)
+    # Recursive lookup via mtime-validated index (for backward compat: "ai_monitoring" → find anywhere)
     # Also match against the 'name' field inside YAML files.
-    for root, dirs, files in os.walk(jobs_dir):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith("_")]
-        for fn in files:
-            if not fn.endswith((".yaml", ".yml")):
-                continue
-            file_path = os.path.join(root, fn)
-            rel = os.path.relpath(file_path, jobs_dir)
-            rel_no_ext = rel.rsplit(".", 1)[0]
-
-            # 1) Exact match by relative path
-            if rel_no_ext == job_name:
-                return rel_no_ext
-            # 2) Match by basename (e.g., "ai_monitoring" finds "monitoring/ai_monitoring")
-            base = fn.rsplit(".", 1)[0]
-            if base == job_name:
-                return rel_no_ext
-            # 3) Match by internal 'name' field (case-insensitive, first word heuristic)
-            try:
-                with open(file_path, "r", encoding="utf-8") as fh:
-                    data = load_yaml(fh) or {}
-                file_job_name = data.get("name", "")
-                if file_job_name.lower() == job_name.lower():
-                    return rel_no_ext
-            except Exception:
-                pass
+    exact, by_base, by_name = _job_index(jobs_root)
+    if job_name in exact:
+        return job_name
+    if job_name in by_base:
+        return by_base[job_name]
+    lower = job_name.lower()
+    if lower in by_name:
+        return by_name[lower]
 
     return None
 

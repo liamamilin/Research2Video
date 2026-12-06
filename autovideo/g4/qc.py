@@ -138,11 +138,14 @@ def _sample_frames(run_dir: Path, case_id: str, compiled: dict, out_dir: Path) -
         samples.setdefault(after, {"labels": []})["labels"].append(f"{beat['id']}:after")
         beat_rows.append({"id": beat["id"], "action": beat["action"], "frame": frame,
                           "before_frame": before, "after_frame": after})
+    import numpy as np
     frames = sorted(samples)
     expression = "+".join(f"eq(n\\,{frame})" for frame in frames)
     out_dir.mkdir(parents=True, exist_ok=True)
+    for stale in out_dir.glob("frame-*.png"):
+        stale.unlink(missing_ok=True)
     _fixed_command("sample-frames", [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", video,
-                    "-vf", f"select={expression}", "-vsync", "0", out_dir / "frame-%03d.png"],
+                    "-vf", f"select={expression}", "-vsync", "0", out_dir / "frame-%06d.png"],
                    out_dir / "logs", timeout=180)
     paths = sorted(out_dir.glob("frame-*.png"))
     if len(paths) != len(frames):
@@ -165,7 +168,6 @@ def _sample_frames(run_dir: Path, case_id: str, compiled: dict, out_dir: Path) -
             draw.rectangle((0, height - my, width - 1, height - 1), fill=255)
             draw.rectangle((0, 0, mx, height - 1), fill=255)
             draw.rectangle((width - mx, 0, width - 1, height - 1), fill=255)
-            import numpy as np
             px = np.asarray(rgb, dtype=np.uint8)
             edge = np.asarray(border, dtype=np.uint8) > 0
             signal = np.max(px, axis=2) > 80
@@ -173,8 +175,10 @@ def _sample_frames(run_dir: Path, case_id: str, compiled: dict, out_dir: Path) -
 
     beat_changes = {}
     for beat in beat_rows:
-        before = np.asarray(Image.open(frame_map[beat["before_frame"]]).convert("RGB"), dtype=np.int16)
-        after = np.asarray(Image.open(frame_map[beat["after_frame"]]).convert("RGB"), dtype=np.int16)
+        with Image.open(frame_map[beat["before_frame"]]) as img_before:
+            before = np.asarray(img_before.convert("RGB"), dtype=np.int16)
+        with Image.open(frame_map[beat["after_frame"]]) as img_after:
+            after = np.asarray(img_after.convert("RGB"), dtype=np.int16)
         ratio = float(np.mean(np.max(np.abs(after - before), axis=2) > 25))
         beat_changes[beat["id"]] = {**beat, "changed_pixel_ratio": ratio}
     _write_contact_sheet(case_id, samples, frame_map, out_dir / "contact-sheet.jpg")
@@ -191,7 +195,8 @@ def _write_contact_sheet(case_id: str, samples: dict[int, dict], frame_map: dict
     draw = ImageDraw.Draw(sheet)
     font = ImageFont.truetype(SUBTITLE_FONT_PATH, 18)
     for index, (frame, metadata) in enumerate(ordered):
-        image = Image.open(frame_map[frame]).convert("RGB")
+        with Image.open(frame_map[frame]) as src:
+            image = src.convert("RGB")
         image.thumbnail((width, height))
         x, y = (index % 3) * width, (index // 3) * (height + label_h)
         draw.text((x + 8, y + 3), f"f{frame} · {', '.join(metadata['labels'])[:54]}",

@@ -29,6 +29,15 @@ def cmd_serve(args):
     from web.settings import get_settings
 
     settings = get_settings()
+    # Overseas source fetches need a local Clash/mihomo proxy; warn only so a
+    # missing proxy does not block opening the local console.
+    try:
+        from core.config import load_system_config
+        from core.local_proxy import ensure_local_proxy
+        ensure_local_proxy(load_system_config(settings.paths.config_dir), required=False)
+    except Exception as exc:  # noqa: BLE001 — serve must still start
+        print(f"Warning: local proxy setup failed ({exc}); continuing without it.",
+              file=sys.stderr)
     # With the gateway in front, the app moves to the internal port so exactly
     # one process owns the URL a browser (or a phone) talks to. The env var lets
     # the gateway choose the port without editing config on the fly.
@@ -70,6 +79,20 @@ def cmd_serve(args):
     if settings.gateway.enabled:
         print(f"(behind the gateway -- users should visit {settings.server.base_url}/)")
 
+    worker_proc = None
+    use_external_worker = (
+        not args.reload
+        and not getattr(args, "in_process_workers", False)
+        and not os.environ.get("AREC_NO_AUTOPILOT_LOOP")
+        and os.environ.get("AREC_EXTERNAL_WORKER", "1") != "0"
+    )
+    if use_external_worker:
+        import subprocess
+        os.environ["AREC_EXTERNAL_WORKER"] = "1"
+        worker_cmd = [sys.executable, str(Path(__file__).resolve()), "worker", "--parent-pid", str(os.getpid())]
+        worker_proc = subprocess.Popen(worker_cmd)
+        print(f"Started isolated background worker (pid={worker_proc.pid})")
+
     try:
         uvicorn.run(
             "web.server:app",
@@ -87,6 +110,15 @@ def cmd_serve(args):
             server_header=False,
         )
     finally:
+        if worker_proc is not None and worker_proc.poll() is None:
+            try:
+                worker_proc.terminate()
+                worker_proc.wait(timeout=5)
+            except Exception:
+                try:
+                    worker_proc.kill()
+                except Exception:
+                    pass
         try:
             runtime_path.unlink(missing_ok=True)
             if os.path.isfile(pid_file) and Path(pid_file).read_text().strip() == str(os.getpid()):
@@ -157,6 +189,11 @@ def cmd_create_user(args, default_role: str | None = None):
     print(f"Created user '{args.username}' (id={uid}, role={role})")
 
 
+def cmd_worker(args):
+    from web.worker import run_forever
+    run_forever(parent_pid=args.parent_pid)
+
+
 def cmd_reindex(args):
     from web.indexer import db as index_db
     from web.indexer.scanner import full_scan
@@ -178,8 +215,13 @@ def main():
     sp.add_argument("--host", help="Override bind host")
     sp.add_argument("--port", type=int, help="Override bind port")
     sp.add_argument("--reload", action="store_true", help="Auto-reload on code change (dev)")
+    sp.add_argument("--in-process-workers", action="store_true", help="Run background loops inside the web process")
     sp.add_argument("--log-level", default="info")
     sp.set_defaults(func=cmd_serve)
+
+    sp = sub.add_parser("worker", help="Run isolated background worker loops")
+    sp.add_argument("--parent-pid", type=int, default=None, help="Exit automatically when parent PID exits")
+    sp.set_defaults(func=cmd_worker)
 
     sp = sub.add_parser("stop", help="Stop the running server")
     sp.set_defaults(func=cmd_stop)

@@ -173,7 +173,7 @@ def run(pipeline, saved: dict, *, force=False) -> dict | None:
     root=pipeline.ARTIFACTS/'mix';root.mkdir(exist_ok=False)
     work=root/'work';work.mkdir()
     package_file=pipeline.ARTIFACTS/'package/package.json'
-    packaged=bool(saved.get('package'))
+    packaged=package_file.is_file() and (pipeline.ARTIFACTS/'package/video.mp4').is_file()
     source=pipeline.ARTIFACTS/'package/video.mp4' if packaged else pipeline.VIDEO_PATH
     from g2.package_stage import probe
     def runner(label,args,timeout=900):return pipeline._run_fixed_command(label,args,pipeline.PROJECT,timeout=timeout)

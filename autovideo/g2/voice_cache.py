@@ -66,35 +66,53 @@ class VoiceChapterCache:
     def restore(self, output: Path) -> dict:
         cached = {}
         output.mkdir(parents=True, exist_ok=True)
+        lock_path = self.root / ".publish.lock"
         for key, group in self.entries:
             entry = self.root / key
+            copied_paths: list[Path] = []
             try:
+                if not entry.exists():
+                    raise FileNotFoundError(entry)
                 if entry.is_symlink():
                     raise ValueError("linked cache entry")
-                manifest = json.loads((entry / "entry.json").read_text())
-                assert manifest["key"] == key and len(manifest["segments"]) == len(group)
-                for index, row in enumerate(manifest["segments"]):
-                    path = entry / f"{index:04d}.wav"
-                    assert not path.is_symlink() and path.stat().st_size == row["bytes"]
-                    assert sha256(path) == row["sha256"]
-                    with wave.open(str(path)) as wav:
-                        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000)
-                        assert wav.getnframes() > 0
-                    assert row["report"]["in_range"] is True
-                restored = {}
-                for index, (segment, row) in enumerate(zip(group, manifest["segments"])):
-                    shutil.copyfile(entry / f"{index:04d}.wav", output / f"{segment['id']}.wav")
-                    restored[segment["id"]] = {**row["report"], "id": segment["id"], "chapter": segment.get("chapter_id"),
-                        "cache_hit": True, "source_generation_seconds": row["report"].get("generation_seconds"),
-                        "generation_seconds": 0}
-                cached.update(restored)
-                self.header = manifest["header"]
-                self.hits.append(key)
+                lock_handle = lock_path.open("a+") if self.root.is_dir() else None
                 try:
-                    (entry / ".access").touch()
-                except OSError:
-                    pass
+                    if lock_handle is not None:
+                        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_SH)
+                    manifest = json.loads((entry / "entry.json").read_text())
+                    assert manifest["key"] == key and len(manifest["segments"]) == len(group)
+                    for index, row in enumerate(manifest["segments"]):
+                        path = entry / f"{index:04d}.wav"
+                        assert not path.is_symlink() and path.stat().st_size == row["bytes"]
+                        assert sha256(path) == row["sha256"]
+                        with wave.open(str(path)) as wav:
+                            assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000)
+                            assert wav.getnframes() > 0
+                        assert row["report"]["in_range"] is True
+                    restored = {}
+                    for index, (segment, row) in enumerate(zip(group, manifest["segments"])):
+                        dest = output / f"{segment['id']}.wav"
+                        shutil.copyfile(entry / f"{index:04d}.wav", dest)
+                        copied_paths.append(dest)
+                        restored[segment["id"]] = {**row["report"], "id": segment["id"], "chapter": segment.get("chapter_id"),
+                            "cache_hit": True, "source_generation_seconds": row["report"].get("generation_seconds"),
+                            "generation_seconds": 0}
+                    cached.update(restored)
+                    self.header = manifest["header"]
+                    self.hits.append(key)
+                    try:
+                        (entry / ".access").touch()
+                    except OSError:
+                        pass
+                finally:
+                    if lock_handle is not None:
+                        try:
+                            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                        finally:
+                            lock_handle.close()
             except (OSError, ValueError, KeyError, TypeError, AssertionError, wave.Error):
+                for partial in copied_paths:
+                    partial.unlink(missing_ok=True)
                 self.misses.append((key, group))
         return cached
 

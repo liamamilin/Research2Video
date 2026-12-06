@@ -1,0 +1,42 @@
+# 文稿配方（v2 双轨灰度）：深度研究单条（4 步上下文解耦 + N2 娓娓道来语感 + 逐字不变自动切章）。
+# 完整保留现网品牌、包装、人设（洛洛）与片尾来源卡；不影响任何旧配方。
+
+name: 深度研究（v2 单条）
+description: 面向{{audience}}，基于 4 步一手核实深度研究报告，用 4 步上下文解耦口播讲透核心矛盾、账本与适用边界。
+status: enabled
+tags:
+  domain:
+    key: ai
+    name: AI 与科技商业
+  type:
+    key: deep_dive
+    name: 深度研究
+  format:
+    key: long
+    name: B 站横屏长
+audiences: [general, developer, non_tech]
+target_minutes: 8
+minutes_range: [5, 12]
+topic:
+  kind: single
+  whole_report: true
+  fields: [核心角度, 目标受众, 为什么有人在乎]
+research:
+  mode: none
+writing:
+  pipeline: decoupled_v1
+  default_style:
+    depth: '{{audience.depth}}'
+    tone: explainer
+  style: |
+    面向{{audience}}把整份深度研究消化透后娓娓道来，围绕核心矛盾和一手账本层层推进，守住数字口径与反例边界，不念数据表、不带读报告腔。
+output:
+  use: motion
+  voice_id: voxcpm_anchor
+  packaging:
+    use: common
+    label: 深度研究
+    outro:
+      lines:
+      - 深度研究 · 主要来源见简介
+      seconds: 3

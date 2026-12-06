@@ -1,0 +1,16 @@
+name: "AI 与科技商业 · 资讯速览（v2 灰度）"
+description: "v2 双轨灰度：Step 1 统一广度扫描（原页日期校验 + 跨日已报避重与续集识别），主报告仅保留本期采纳卡片与一手来源，旁路保存排除记录与深度研究候选。"
+domain: AI 大模型、编程智能体、芯片与科技商业动态
+topic: "AI 大模型、编程智能体、芯片/硬件供应链与科技商业化动态"
+enabled: true
+research_mode: news_scan_v1
+collection_days: 2
+language: "zh"
+schedule:
+  type: "manual"
+runtime:
+  timeout_seconds: 2400
+  v2_scan_timeout_seconds: 900
+  skip_if_running: true
+prompt: "v2 news_scan_v1 统一广度扫描（由 core/research_v2.py 执行）"
+output: "output/v2_gray/{date}_ai_news_digest_v2.md"

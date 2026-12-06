@@ -5,12 +5,14 @@ See spec/video-scripts.md and, for styles and restyling, spec/video-adaptation.m
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 from typing import Literal, Optional
 
 from fastapi import Query, APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.video import columns as video_columns
@@ -172,18 +174,25 @@ def cell_coverage(user=Depends(require_viewer)) -> list[dict]:
 @router.get("/board")
 def home_board(user=Depends(require_viewer)) -> dict:
     """Counts per pipeline stage and what needs the user, for the home page."""
-    from web.services import video_board
+    from web.services import read_cache, video_board
 
     paths = get_settings().paths
-    return video_board.board(_known_columns(), config_dir=paths.config_dir, jobs_dir=paths.jobs_dir)
+    key = (paths.config_dir, paths.jobs_dir, read_cache.state_revision(paths.state_dir))
+    return read_cache.cached(
+        "video_board", key, 120.0,
+        lambda: video_board.board(_known_columns(), config_dir=paths.config_dir, jobs_dir=paths.jobs_dir),
+        stale_seconds=300.0,
+    )
 
 
 @router.get("/alerts")
 def automation_alerts(user=Depends(require_viewer)) -> list[dict]:
     """What ran on its own this week and went wrong (empty batches, failed or restarted jobs, missed plans)."""
-    from web.services import automation_health
+    from web.services import automation_health, read_cache
 
-    return automation_health.alerts()
+    paths = get_settings().paths
+    key = (paths.state_dir, read_cache.state_revision(paths.state_dir))
+    return read_cache.cached("video_alerts", key, 120.0, automation_health.alerts, stale_seconds=300.0)
 
 
 class AlertAckIn(BaseModel):
@@ -196,8 +205,10 @@ class AlertAckIn(BaseModel):
 def ack_alert(body: AlertAckIn, user=Depends(require_editor)) -> dict:
     """The user has seen an alert: it leaves the board."""
     from core.video import autopilot_store
+    from web.services import read_cache
 
     autopilot_store.ack_alert(body.key, user["username"])
+    read_cache.invalidate("video_alerts")
     audit.log("automation_alert_ack", user=user["username"], target=body.key, result="acked")
     return {"key": body.key, "acked": True}
 
@@ -205,27 +216,41 @@ def ack_alert(body: AlertAckIn, user=Depends(require_editor)) -> dict:
 @router.get("/shipments")
 def shipments(user=Depends(require_viewer), compact: bool = False, include_history: bool = False) -> list[dict]:
     """Approved scripts with their render and publication state, for the 成片与发布 page."""
-    from web.services import video_board
+    from web.services import read_cache, video_board
 
-    rows = video_board.shipments(_known_columns(), include_history=include_history)
-    if compact:
-        from web.services.video_list_payload import compact as project
-        return [project(row) for row in rows]
-    return rows
+    paths = get_settings().paths
+    key = (compact, include_history, read_cache.state_revision(paths.state_dir))
+
+    def _compute() -> list[dict]:
+        rows = video_board.shipments(_known_columns(), include_history=include_history)
+        if compact:
+            from web.services.video_list_payload import compact as project
+            return [project(row) for row in rows]
+        return rows
+
+    return read_cache.cached("video_shipments", key, 120.0, _compute, stale_seconds=300.0)
 
 
 @router.get("/quality")
 def draft_quality(limit: int = 200, user=Depends(require_viewer)) -> dict:
     """How much of each approved script's generated draft survived editing (core/video/quality.py)."""
     from core.video import quality
+    from web.services import read_cache
 
-    reports = []
-    for script in store.list_scripts(limit=min(max(limit, 1), 500)):
-        row = quality.script_report(script, [store.get_version(script["id"], v["version"])
-                                             for v in store.list_versions(script["id"])])
-        if row is not None:
-            reports.append(row)
-    return {"columns": quality.summarize(reports), "scripts": reports}
+    clamped = min(max(limit, 1), 500)
+    paths = get_settings().paths
+    key = (clamped, read_cache.state_revision(paths.state_dir))
+
+    def _compute() -> dict:
+        reports = []
+        for script in store.list_scripts(limit=clamped):
+            row = quality.script_report(script, [store.get_version(script["id"], v["version"])
+                                                 for v in store.list_versions(script["id"])])
+            if row is not None:
+                reports.append(row)
+        return {"columns": quality.summarize(reports), "scripts": reports}
+
+    return read_cache.cached("video_quality", key, 120.0, _compute, stale_seconds=300.0)
 
 
 @router.get("/styles")
@@ -592,28 +617,92 @@ def create_script(body: ScriptCreateIn, request: Request, user=Depends(require_e
     return _script_summary(script)
 
 
-@router.get("/scripts")
-def list_scripts(limit: int = 100000, archived: bool = False, user=Depends(require_viewer), compact: bool = False) -> list[dict]:
-    published = store.published_versions_by_script()
-    renders = store.render_statuses_by_script()
-    scripts = store.list_scripts(limit=100000) + store.list_scripts(limit=100000, archived=True)
+def list_scripts(limit: int = 100000, archived: bool = False, user=None, compact: bool = False) -> list[dict]:
+    from web.services import distributions, read_cache
+
     paths = get_settings().paths
-    owners, _ = outputs.script_owners(paths.config_dir, paths.jobs_dir, scripts)
-    scripts = sorted((s for s in scripts if bool(s.get("archived") or owners[s["id"]]["matrix_archived"]) == archived),
-                     key=lambda s: (s["created_at"], s["id"]), reverse=True)[:min(max(limit, 1), 100000)]
-    versions = store.current_versions([s["id"] for s in scripts])
-    columns = _known_columns()
-    from web.services import distributions
-    distribution_rows = distributions.overview(scripts)
-    rows = [{**_script_summary(s, published, versions=versions),
-             "distributions": [d for d in distribution_rows[s["id"]] if d["version"] == s["current_version"]],
-             **{k: v for k, v in owners[s["id"]].items() if k != "matrix_archived"},
-             "column_label": '本地视频' if s['topic'].get('local_video') else owners[s["id"]]["production_name"] or (columns.get(s["column_key"]).name if columns.get(s["column_key"]) else s["column_key"]),
-             **progress.render_state(s, renders.get(s["id"], []))} for s in scripts]
-    if compact:
-        from web.services.video_list_payload import compact as project
-        return [project(row) for row in rows]
-    return rows
+    clamped = min(max(limit, 1), 100000)
+    key = (clamped, archived, compact, paths.config_dir, paths.jobs_dir, read_cache.state_revision(paths.state_dir))
+
+    def _compute() -> list[dict]:
+        published = store.published_versions_by_script()
+        renders = store.render_statuses_by_script()
+        scripts = (store.list_scripts(limit=100000) + store.list_scripts(limit=100000, archived=True)
+                   if archived else store.list_scripts(limit=100000))
+        owners, _ = outputs.script_owners(paths.config_dir, paths.jobs_dir, scripts)
+        scripts = sorted((s for s in scripts if bool(s.get("archived") or owners[s["id"]]["matrix_archived"]) == archived),
+                         key=lambda s: (s["created_at"], s["id"]), reverse=True)[:clamped]
+        versions = store.current_versions([s["id"] for s in scripts])
+        columns = _known_columns()
+        distribution_rows = distributions.overview(scripts)
+        rows = [{**_script_summary(s, published, versions=versions),
+                 "distributions": [d for d in distribution_rows[s["id"]] if d["version"] == s["current_version"]],
+                 **{k: v for k, v in owners[s["id"]].items() if k != "matrix_archived"},
+                 "column_label": '本地视频' if s['topic'].get('local_video') else owners[s["id"]]["production_name"] or (columns.get(s["column_key"]).name if columns.get(s["column_key"]) else s["column_key"]),
+                 **progress.render_state(s, renders.get(s["id"], []))} for s in scripts]
+        if compact:
+            from web.services.video_list_payload import compact as project
+            return [project(row) for row in rows]
+        return rows
+
+    return read_cache.cached("video_scripts", key, 120.0, _compute, stale_seconds=300.0)
+
+
+@router.get("/scripts")
+def list_scripts_http(
+    request: Request,
+    limit: int = 100000,
+    offset: int = 0,
+    archived: bool = False,
+    matrix: str = "",
+    status: str = "",
+    q: str = "",
+    user=Depends(require_viewer),
+    compact: bool = False,
+) -> Response:
+    """Serve pre-serialized (and pre-gzipped) script lists from the worker pool so large responses never block the event loop."""
+    from web.list_compression import accepts_gzip
+    from web.services import read_cache
+
+    paths = get_settings().paths
+    clamped = min(max(limit, 1), 100000)
+    clamped_offset = max(offset, 0)
+    matrix_filter = matrix.strip()
+    status_filter = status.strip().upper()
+    query_filter = q.strip().lower()
+    rev = read_cache.state_revision(paths.state_dir)
+    key = (clamped, clamped_offset, archived, compact, matrix_filter, status_filter, query_filter,
+           paths.config_dir, paths.jobs_dir, rev)
+
+    def _encode() -> tuple[bytes, bytes, int]:
+        rows = list_scripts(limit=100000, archived=archived, user=user, compact=compact)
+        if matrix_filter:
+            rows = [r for r in rows if (r.get("matrix") or "_independent") == matrix_filter]
+        if status_filter:
+            rows = [r for r in rows if str(r.get("status") or "").upper() == status_filter]
+        if query_filter:
+            rows = [
+                r for r in rows
+                if query_filter in " ".join(str(x or "") for x in (
+                    r.get("title"), (r.get("topic") or {}).get("title"), r.get("job_name"),
+                    r.get("job"), r.get("matrix_name"), r.get("column_label"),
+                )).lower()
+            ]
+        total = len(rows)
+        sliced = rows[clamped_offset:clamped_offset + clamped] if (clamped_offset or clamped < total) else rows
+        raw = json.dumps(sliced, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+        gz = gzip.compress(raw, compresslevel=3) if len(raw) >= 1024 else b""
+        return raw, gz, total
+
+    raw, gz, total = read_cache.cached("video_scripts_http", key, 120.0, _encode, stale_seconds=300.0)
+    headers = {"Vary": "Accept-Encoding", "X-Total-Count": str(total)}
+    if gz and "range" not in request.headers and accepts_gzip(request.headers.get("accept-encoding", "")):
+        return Response(
+            content=gz,
+            media_type="application/json",
+            headers={**headers, "Content-Encoding": "gzip"},
+        )
+    return Response(content=raw, media_type="application/json", headers=headers)
 
 
 class ArchiveIn(BaseModel):
@@ -627,8 +716,8 @@ def archive_script(script_id: str, body: Optional[ArchiveIn] = None, user=Depend
     """Hide a script from the board and the lists (or bring it back). Nothing is deleted."""
     script = _script_or_404(script_id)
     flag = body.archived if body else True
-    if flag and script["status"] in ("RESEARCHING", "WRITING"):
-        raise HTTPException(409, detail=ApiError.make("busy", "文稿还在研究或写稿，完成后才能归档"))
+    if flag and (store.is_script_busy(script) or video_workflow.is_active(script_id)):
+        raise HTTPException(409, detail=ApiError.make("busy", "文稿还在研究、写稿或审计，完成后才能归档"))
     fields = {"archived": 1 if flag else 0}
     if not flag and script["topic"].get("content_archive"):
         topic = dict(script["topic"])
@@ -655,6 +744,8 @@ def get_script(script_id: str, version: Optional[int] = None, user=Depends(requi
     column = _known_columns().get(script["column_key"])
     if current is not None and column is not None:
         current = {**current, "checks": video_workflow.rule_checks(current, column)}
+    renders = store.list_renders(script_id)
+    latest_version = current if shown == script["current_version"] else None
     return {
         **script,
         "selection_skip": topic_progress.selection_skips([script]).get(script_id),
@@ -664,13 +755,13 @@ def get_script(script_id: str, version: Optional[int] = None, user=Depends(requi
         "configuration": context(script, current, get_settings().paths.config_dir, get_settings().paths.jobs_dir),
         "version_shown": current,
         "versions": store.list_versions(script_id),
-        "renders": [_render_out(r) for r in store.list_renders(script_id)],
+        "renders": [_render_out(r) for r in renders],
         "publications": store.list_publications(script_id),
         "platform_uploads": platform_manager.script_uploads(script_id),
         "distributions": distributions.overview([script])[script_id],
         "rechecks": store.list_rechecks(script_id)[:5],
         # research → write → audit → approve → render, read off the records above; and who started what
-        "steps": video_executor.steps_of(script),
+        "steps": video_executor.steps_of(script, version=latest_version, renders=renders, column=column),
         "events": video_steps.events(script_id),
         # the plan waiting for the user, when the recipe pauses after the plan (writing.pause_after_plan)
         "pending_plan": _plan_out(video_plans.pending(script_id)) if script["status"] == "PLAN_READY" else None,
@@ -790,8 +881,8 @@ class ScriptEditIn(BaseModel):
 def edit_script(script_id: str, body: ScriptEditIn, user=Depends(require_editor)) -> dict:
     """Save an edit as a new version. An approved script goes back to DRAFT."""
     script = _script_or_404(script_id)
-    if script["status"] not in ("DRAFT", "APPROVED"):
-        raise HTTPException(409, detail=ApiError.make("not_editable", f"文稿当前是 {script['status']}，还不能编辑"))
+    if script["status"] not in ("DRAFT", "APPROVED") or store.is_script_busy(script) or video_workflow.is_active(script_id):
+        raise HTTPException(409, detail=ApiError.make("not_editable", f"文稿当前是 {script['status']} 或正在审计，暂不能编辑"))
     if body.base_version is not None and store.get_version(script_id, body.base_version) is None:
         raise _not_found("这个版本")
     version = video_workflow.save_edit(

@@ -91,5 +91,8 @@ def test_sets_horizontal_cover_in_its_own_tab():
 @pytest.mark.parametrize('counts,read_back', [({'tile': 2}, True), ({'actual_cover_input': 0}, True), ({}, False)])
 def test_missing_or_unsaved_cover_does_not_silently_continue(counts, read_back):
     page = Page(counts, read_back)
-    with pytest.raises(DouyinError):
+    with pytest.raises(DouyinError) as exc_info:
         asyncio.run(set_portrait_cover(page, '/portrait.jpg', click))
+    if not read_back:
+        assert '回读已保存竖封面缩略图' in str(exc_info.value)
+        assert 'TimeoutError' in str(exc_info.value)

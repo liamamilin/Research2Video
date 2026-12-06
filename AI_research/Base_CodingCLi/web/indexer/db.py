@@ -526,8 +526,11 @@ def _filter_clause(
         where_parts.append('path >= ? AND path < ?')
         params.extend([path_prefix, path_prefix + '\U0010ffff'])
     if paths is not None:
-        where_parts.append('path IN (' + ','.join('?' for _ in paths) + ')')
-        params.extend(paths)
+        if not paths:
+            where_parts.append("1 = 0")
+        else:
+            where_parts.append('path IN (' + ','.join('?' for _ in paths) + ')')
+            params.extend(paths)
     return where_parts, params
 
 
@@ -553,9 +556,9 @@ def latest_round_date() -> str:
     """
     with connect() as conn:
         row = conn.execute(
-            "SELECT report_date FROM reports WHERE report_date != ''"
-            " ORDER BY report_date DESC").fetchall()
-        for candidate in [r["report_date"] for r in row][:14]:
+            "SELECT DISTINCT report_date FROM reports WHERE report_date != ''"
+            " ORDER BY report_date DESC LIMIT 14").fetchall()
+        for candidate in [r["report_date"] for r in row]:
             # GLOB, not LIKE: SQLite's LIKE has no [...] character class, so
             # the usual "[_]" trick matches nothing at all.
             has_synthesis = conn.execute(
@@ -679,7 +682,7 @@ def get_report_tree(
                 children = _to_list(val["children"])
                 count = sum(c.get("count", 1) for c in children)
                 if not children:
-                    return []  # nothing matched inside: do not show the branch
+                    continue  # nothing matched inside: skip empty branch without dropping siblings
                 entry: dict = {"name": key, "type": "dir", "children": children,
                                "count": count}
                 if children:

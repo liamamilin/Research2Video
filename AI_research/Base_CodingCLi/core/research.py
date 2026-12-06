@@ -67,10 +67,9 @@ _REFUSAL_MARKERS = (
     "context length", "maximum context", "prompt is too long",
     "internal server error", "service unavailable",
     "upstream connect error", "bad gateway", "gateway timeout",
-    "502", "503", "504", "traceback (most recent call last)",
+    "traceback (most recent call last)",
 )
-# A report is expected to have at least one Markdown heading.
-_HEADING_RE = re.compile(r"^#{1,6}\s+\S", re.MULTILINE)
+_HTTP_ERROR_CODE_RE = re.compile(r"\b(?:http|error|status)\s*[:/]?\s*(?:502|503|504)\b", re.IGNORECASE)
 
 
 def report_problem(content: str, tools_used: int = 0,
@@ -90,6 +89,9 @@ def report_problem(content: str, tools_used: int = 0,
     for marker in _REFUSAL_MARKERS:
         if marker in lowered:
             return f"看起来是错误信息（含 {marker!r}）"
+    http_err = _HTTP_ERROR_CODE_RE.search(lowered)
+    if http_err:
+        return f"看起来是错误信息（含 {http_err.group(0)!r}）"
     return None
 
 
@@ -196,8 +198,7 @@ class _NoSearch:
         raise RuntimeError("this Job reads only its declared sources; web search is switched off for it")
 
 
-_FETCH_SYSTEM_PROMPT = """根据素材，产出目标观众愿意看、听得懂、想继续看的视频。
-当前步骤：研究事情本身，把有意思的发现、它的来龙去脉和具体细节写明白，原始资料链接随内容保留。
+_FETCH_SYSTEM_PROMPT = """根据素材写研究报告，把有意思的发现、它的来龙去脉和具体细节写明白，原始资料链接随内容保留。
 报告使用任务给定的语言和数据格式。"""
 
 
@@ -364,7 +365,11 @@ class ResearchAgent:
         if complete and getattr(response, "finish_reason", None) == "length":
             from .research_batches import Truncated
             raise Truncated("分批研究稿被模型输出长度截断，结果不完整")
-        return response.content.strip()
+        content = response.content.strip()
+        problem = report_problem(content, self._tools_used)
+        if problem:
+            raise LLMError(f"模型输出不是可用报告：{problem}")
+        return content
 
     def close(self) -> None:
         """Release HTTP resources."""
@@ -470,7 +475,19 @@ class ResearchAgent:
         messages.append({"role": "user", "content": _FINALIZE_PROMPT})
         response = self.llm.chat(messages, tools=None)
         self._log_usage()
-        return response.content.strip()
+        return self._validate_report_response(response)
+
+    def _validate_report_response(self, response) -> str:
+        content = response.content.strip()
+        if response.finish_reason == "length":
+            raise LLMError(
+                f"模型输出在 {self.llm.config.max_tokens} tokens 处被截断，"
+                "报告不完整；请提高 ai.max_tokens 或缩小任务范围"
+            )
+        problem = report_problem(content, self._tools_used)
+        if problem:
+            raise LLMError(f"模型输出不是可用报告：{problem}")
+        return content
 
     def _execute_tool(self, name: str, arguments: dict) -> str:
         try:
@@ -482,7 +499,15 @@ class ResearchAgent:
                 parsed = urlsplit(url)
                 if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
                     return "Error: provide a public HTTP or HTTPS URL without credentials"
+                from . import source_pages
+                cached = source_pages.get_cached_page(url)
+                if cached:
+                    self._remember(cached)
+                    rendered = self._truncate(SearchClient.format_results(cached), self.config.max_chars_per_call)
+                    self.materials.append(rendered)
+                    return rendered
                 result = self.search.read_page(url)
+                source_pages.store_cached_page(url, [result])
                 self._remember([result])
                 rendered = self._truncate(SearchClient.format_results([result]), self.config.max_chars_per_call)
                 self.materials.append(rendered)
@@ -582,11 +607,15 @@ class ResearchAgent:
         if base is None:
             return f"Error: path escapes the workspace: {directory}"
         matches = glob.glob(os.path.join(base, pattern), recursive=True)
-        files = sorted(
-            os.path.relpath(m, self.workspace)
-            for m in matches
-            if os.path.isfile(m)
-        )
+        files = []
+        for match in matches:
+            if not os.path.isfile(match):
+                continue
+            resolved = self._resolve_workspace_path(match)
+            if resolved is None or is_sensitive_path(resolved, self.workspace):
+                continue
+            files.append(os.path.relpath(resolved, self.workspace))
+        files = sorted(set(files))
         if not files:
             return f"(no files matching {pattern} under {directory})"
         return "\n".join(files[:200])
@@ -641,7 +670,7 @@ class ResearchAgent:
         ]
         response = self.llm.chat(messages, tools=None)
         self._log_usage()
-        return response.content.strip()
+        return self._validate_report_response(response)
 
     def _plan_queries(self, task_prompt: str) -> list[str]:
         try:

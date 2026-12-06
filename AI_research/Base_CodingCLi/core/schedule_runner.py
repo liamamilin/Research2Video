@@ -103,11 +103,18 @@ def autopilot_due(state_dir: str, now: float, runtime: Runtime | None = None) ->
     Reads video.db directly (stdlib only) so this works while the web app is down. With ``runtime`` it also asks whether a
     Job with auto configs has a new report to write from."""
     import sqlite3
+    from core.sqlite_util import connect_readonly
+    chain_path=Path(state_dir)/'chains.db'
+    if chain_path.is_file():
+        try:
+            with connect_readonly(str(chain_path), timeout=2.0) as db:
+                if db.execute("SELECT 1 FROM runs WHERE json_extract(data,'$.status') IN ('RUNNING','CANCELLING') LIMIT 1").fetchone():return True
+        except sqlite3.Error:pass
     path = Path(state_dir) / 'video.db'
     if not path.is_file():
         return False
     try:
-        with sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=2) as db:
+        with connect_readonly(str(path), timeout=2.0) as db:
             if db.execute("SELECT 1 FROM autopilot_runs WHERE status = 'RUNNING' LIMIT 1").fetchone():
                 return True
             if db.execute("SELECT 1 FROM autopilot_plans WHERE enabled = 1 AND next_fire IS NOT NULL"
@@ -164,16 +171,17 @@ def poke_autopilot(runtime: Runtime, now: float, interval: float = 30.0, port: i
     except OSError:
         pass
     for host in hosts:
+        conn = http.client.HTTPConnection(host, port, timeout=5)
         try:
-            conn = http.client.HTTPConnection(host, port, timeout=5)
             conn.request('GET', '/api/health')
             body = conn.getresponse().read()
-            conn.close()
             json.loads(body)
             return True
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             continue  # not the gateway, or it is down; try the next address, then the next tick asks again
-    return True
+        finally:
+            conn.close()
+    return False
 
 
 def dispatch_once(runtime: Runtime, store: ScheduleStore, now: float | None = None, spawn=spawn_worker) -> int:
@@ -196,7 +204,7 @@ def dispatch_once(runtime: Runtime, store: ScheduleStore, now: float | None = No
     except Exception:
         logger.exception('Video pipeline wake-up failed')
     store.heartbeat({'checked_at': now, 'status': 'ok', 'pid': os.getpid(), 'runtime': runtime.identity(),
-                     'issue_context_version': 1})
+                     'issue_context_version': 1, 'chain_tracking_version': 1})
     return launched
 
 
@@ -210,6 +218,7 @@ def execute_job(runtime: Runtime, job_name: str, cancel: threading.Event, *, con
     from core.budget import pipeline_allowed
     from core.config import load_system_config
     from core.engine import ResearchEngine
+    from core.local_proxy import ProxyUnavailableError, ensure_local_proxy
     state.use_state_dir(runtime.state_dir)
     lock._LOCK_DIR = str(Path(runtime.state_dir) / 'locks')
     report_meta.META_FILE = str(Path(runtime.state_dir) / 'report_meta.jsonl')
@@ -223,8 +232,13 @@ def execute_job(runtime: Runtime, job_name: str, cancel: threading.Event, *, con
             return 'blocked', '此期次入队时研究任务已停用', None
     except ValueError as exc:
         return 'blocked', str(exc), None
+    sys_cfg = load_system_config(runtime.config_dir)
+    try:
+        ensure_local_proxy(sys_cfg)
+    except ProxyUnavailableError as exc:
+        return 'failed', f'本地代理不可用：{exc}', None
     if not job.get('source_collection'):
-        allowed, reason = pipeline_allowed(load_system_config(runtime.config_dir))
+        allowed, reason = pipeline_allowed(sys_cfg)
         if not allowed:
             return 'blocked', reason, None
     from core.matrices import cap_block
@@ -237,11 +251,15 @@ def execute_job(runtime: Runtime, job_name: str, cancel: threading.Event, *, con
                             cancel_token=cancel, user='scheduler')
     engine.run_context = context or {}
     output = engine.run_job(canonical)
-    if output and Path(output).is_file():
-        return 'success', '', str(Path(output).resolve())
+    if output:
+        report = Path(runtime.workspace) / output
+        if report.is_file():
+            return 'success', '', str(report.resolve())
     last = state.StateManager.get(canonical) or {}
     if job.get('source_collection') and last.get('last_status') == 'skipped':
         return 'skipped', '素材积累已关闭，未调用模型或生产视频', None
+    if job.get('research_mode') in ('news_scan_v1', 'deep_research_v1') and last.get('last_status') == 'skipped':
+        return 'skipped', last.get('last_error') or '本期无新增或审稿终止，已跳过出片', None
     return 'failed', ('任务超过运行时限' if cancel.is_set() else last.get('last_error') or '任务未生成报告，可能已有同名任务运行'), None
 
 

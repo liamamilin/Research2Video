@@ -33,6 +33,16 @@ def checkpoint(pipeline, source: str) -> dict | None:
                 or not any(c.get("label") == "compile-ir" and c.get("exit_code") == 0 for c in commands)
                 or not any(c.get("label") == "render" and c.get("exit_code") == 1 for c in commands)):
             return None
+        prior_plan_path = previous.parent / "production-plan.json"
+        if saved.get("production_plan") is not None or prior_plan_path.is_file():
+            if not prior_plan_path.is_file():
+                return None
+            prior_plan = json.loads(prior_plan_path.read_text())
+            if prior_plan.get("sha256") != (saved.get("production_plan") or {}).get("sha256"):
+                return None
+        requested_form = os.environ.get("AUTOVIDEO_G2_VIDEO_FORM")
+        if requested_form and requested_form != "auto" and brief.get("selected_form") != requested_form:
+            return None
         for name in ("final-narration-plan.json", "caption-alignment.json", "captions.srt", "tts-metrics.json"):
             if not (artifacts / name).is_file():
                 return None
@@ -48,7 +58,13 @@ def resume(pipeline, source: str) -> dict | None:
     if ready is None:
         return None
     previous = ready["previous"]
-    shutil.copytree(previous / "fixtures", pipeline.FIXTURE_ROOT, dirs_exist_ok=True)
+    src_fixtures = previous / "fixtures"
+    if src_fixtures.is_symlink():
+        return None
+    for candidate in src_fixtures.rglob("*"):
+        if candidate.is_symlink():
+            return None
+    shutil.copytree(src_fixtures, pipeline.FIXTURE_ROOT, dirs_exist_ok=True)
     excluded = {"model-cost.json", "render-resources.json", "render-props.json", "production-execution.json",
                 "generation-schedule.json", "reused-plans.json", "render-checkpoint-reuse.json"}
     for path in (previous / "artifacts").iterdir():

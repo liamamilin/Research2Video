@@ -1,0 +1,8 @@
+name: 区块链动态 · 资讯速览（v2 合集）
+job: chains/blockchain_updates
+recipe: news_digest_v2
+audience: general
+auto: 1
+render:
+  video_speed: 1.25
+  voice_id: voxcpm_anchor

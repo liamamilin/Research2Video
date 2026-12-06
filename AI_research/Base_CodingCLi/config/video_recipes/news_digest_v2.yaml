@@ -1,0 +1,42 @@
+# 文稿配方（v2 双轨灰度）：资讯合集（4 步上下文解耦 + N2 娓娓道来语感 + 逐字不变自动切章）。
+# 完整保留现网品牌、包装、人设（洛洛）与片尾来源卡；不影响任何旧配方。
+
+name: 资讯速览（v2 合集）
+description: 面向{{audience}}，用 4 步上下文解耦口播把候选资讯池做主编级减法、分组与串联，按当期信息密度自然决定时长、娓娓道来核心主线。
+status: enabled
+tags:
+  domain:
+    key: ai
+    name: AI 与科技商业
+  type:
+    key: digest
+    name: 资讯速览
+  format:
+    key: long
+    name: B 站横屏长
+audiences: [general, developer, non_tech]
+target_minutes: 4
+minutes_range: [2, 6]
+topic:
+  kind: single
+  whole_report: true
+  fields: [核心角度, 目标受众]
+research:
+  mode: none
+writing:
+  pipeline: decoupled_v1
+  default_style:
+    depth: '{{audience.depth}}'
+    tone: concise
+  style: |
+    面向{{audience}}讲述本期最值得关注的几条主线，像刚消化完最新行业动态的懂行朋友面对面聊天，自然顺畅、有取舍、不念报告。
+output:
+  use: motion
+  voice_id: voxcpm_anchor
+  packaging:
+    use: common
+    label: 资讯速览
+    outro:
+      lines:
+      - 主要来源见简介
+      seconds: 3

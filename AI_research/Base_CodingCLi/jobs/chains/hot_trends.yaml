@@ -1,0 +1,18 @@
+name: 每日重要热点 · 资讯速览（v2）
+domain: 每日重要热点
+topic: |
+  近 48 小时跨领域重要热点（宏观经济与政策变化、财经市场与财报异动、头部商业公司重大动作、科技与消费产品发布、产业与供应链拐点、民生消费与行业新规）。
+  入选要求：影响面广（影响普通人钱包/工作/消费或行业格局）、有一手官方公告/监管统计/财报或权威主流媒体来源、有明确时间增量。
+  严格排除红线：敏感时政与军事冲突、明星娱乐八卦、饭圈与电竞/体育口水战、纯情绪化争议和空洞公关稿。
+enabled: true
+language: zh
+research_mode: news_scan_v1
+collection_days: 2
+schedule:
+  type: manual
+runtime:
+  timeout_seconds: 2400
+  v2_scan_timeout_seconds: 900
+  skip_if_running: true
+prompt: "v2 news_scan_v1 统一广度扫描（由 core/research_v2.py 执行）"
+output: output/chains/hot_trends/{date}.md

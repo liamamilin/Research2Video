@@ -319,7 +319,24 @@ class GatewayHandler(BaseHTTPRequestHandler):
     # --- proxy ------------------------------------------------------------
     def _proxy(self) -> None:
         path = self.path
-        length = int(self.headers.get("Content-Length") or 0)
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is not None:
+            try:
+                length = int(raw_len)
+                if length < 0:
+                    raise ValueError("negative Content-Length")
+            except ValueError:
+                self._send(400, json.dumps({
+                    "error": {"code": "bad_request", "message": "Invalid Content-Length header"}
+                }).encode("utf-8"), "application/json; charset=utf-8")
+                return
+        else:
+            length = 0
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            self._send(411, json.dumps({
+                "error": {"code": "length_required", "message": "Chunked request bodies require Content-Length"}
+            }).encode("utf-8"), "application/json; charset=utf-8")
+            return
         body = self.rfile.read(length) if length else None
 
         headers = {}
@@ -334,6 +351,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         headers["X-Forwarded-For"] = self.client_address[0]
 
         conn = http.client.HTTPConnection("127.0.0.1", self.supervisor.app_port, timeout=600)
+        headers_sent = False
         try:
             conn.request(self.command, path, body=body, headers=headers)
             upstream = conn.getresponse()
@@ -350,18 +368,25 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if self.command == "HEAD":
                 self.send_header("Content-Length", declared or "0")
                 self.end_headers()
+                headers_sent = True
+                complete = True
             elif declared is not None:
                 self.send_header("Content-Length", declared)
                 self.end_headers()
-                self._pump_plain(upstream, int(declared))
+                headers_sent = True
+                complete = self._pump_plain(upstream, int(declared))
             else:
                 self.send_header("Transfer-Encoding", "chunked")
+                headers_sent = True
                 self._pump_chunked(upstream)
-            self.close_connection = False
+                complete = True
+            self.close_connection = not complete
         except (OSError, http.client.HTTPException) as exc:
             # The app can die between the health check and this request; say so
-            # instead of hanging the browser on a half-open socket.
-            if not self.wfile.closed:
+            # instead of hanging the browser on a half-open socket. Never write a
+            # second HTTP response after headers have already been flushed.
+            self.close_connection = True
+            if not headers_sent and not self.wfile.closed:
                 try:
                     self._send(502, json.dumps({
                         "error": {"code": "app_unreachable", "message": str(exc)}
@@ -371,7 +396,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def _pump_plain(self, upstream, length: int) -> None:
+    def _pump_plain(self, upstream, length: int) -> bool:
         remaining = length
         while remaining > 0:
             chunk = upstream.read(min(65536, remaining))
@@ -380,6 +405,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.wfile.write(chunk)
             self.wfile.flush()
             remaining -= len(chunk)
+        return remaining == 0
 
     def _pump_chunked(self, upstream) -> None:
         self.end_headers()
@@ -532,7 +558,10 @@ def _serve_once(rebinding: str | None = None, fallback: dict | None = None) -> t
 
     def monitor():
         while not stop.wait(1):
-            write(state / 'gateway_runtime.json', {**actual, 'heartbeat': time.time()})
+            try:
+                write(state / 'gateway_runtime.json', {**actual, 'heartbeat': time.time()})
+            except OSError:
+                pass
             try:
                 command = json.loads((state / 'gateway_control.json').read_text())
                 key = command.get('id', '')

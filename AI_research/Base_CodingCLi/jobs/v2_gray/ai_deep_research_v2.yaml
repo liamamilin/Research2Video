@@ -1,0 +1,19 @@
+name: "AI 与科技商业 · 深度研究（v2 灰度）"
+description: "v2 双轨灰度：4 步深度研究（广度扫描/读取上游候选 → 无预算一手深挖 1200s → 独立洁净审稿 → 1 轮作者独立复核与单位验算）。"
+domain: AI 大模型、软件工程与科技商业深度研究
+topic: "AI 大模型、软件工程实践、芯片供应链与科技商业模式深度研究"
+enabled: true
+research_mode: deep_research_v1
+upstream_scan_job: v2_gray/ai_news_digest_v2
+collection_days: 7
+language: "zh"
+schedule:
+  type: "manual"
+runtime:
+  timeout_seconds: 7200
+  v2_scan_timeout_seconds: 900
+  v2_deep_timeout_seconds: 1200
+  v2_review_timeout_seconds: 900
+  skip_if_running: true
+prompt: "v2 deep_research_v1 四步深度研究（由 core/research_v2.py 执行）"
+output: "output/v2_gray/{date}_ai_deep_research_v2.md"

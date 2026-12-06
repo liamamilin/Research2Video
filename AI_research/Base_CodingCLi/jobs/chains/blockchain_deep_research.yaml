@@ -1,0 +1,21 @@
+name: 区块链动态 · 深度研究（v2）
+description: "v2 四步深度研究：消费 chains/blockchain_updates 上游候选 → 无预算一手深挖 1200s → 独立洁净审稿 → 1 轮作者独立复核与单位验算。"
+domain: 区块链与 Web3 深度研究
+topic: |
+  区块链协议演进、稳定币与 RWA 金融基础设施、全球监管框架与链上安全事故技术复盘深度研究。
+  严格合规与排除红线：绝不涉及币价预测、K 线分析、喊单、山寨币/Meme 炒作、空投教程或任何交易/开户诱导。
+enabled: true
+research_mode: deep_research_v1
+upstream_scan_job: chains/blockchain_updates
+collection_days: 7
+language: zh
+schedule:
+  type: manual
+runtime:
+  timeout_seconds: 7200
+  v2_scan_timeout_seconds: 900
+  v2_deep_timeout_seconds: 1200
+  v2_review_timeout_seconds: 900
+  skip_if_running: true
+prompt: "v2 deep_research_v1 四步深度研究（由 core/research_v2.py 执行）"
+output: output/chains/blockchain_deep/{date}.md

@@ -40,7 +40,8 @@ from g3.worker import G2ProcessRunner, SingleWorker
 
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
-ARTIFACT_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,40}\.(?:mp4|srt|json|txt|wav)$")
+ARTIFACT_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,40}\.(?:mp4|srt|json|txt|wav|png|jpg)$")
+_LLM_CONFIG_LOCK = __import__("threading").Lock()
 
 
 class CreativeIntent(BaseModel):
@@ -273,10 +274,14 @@ class CreateJobRequest(BaseModel):
         if value not in VOICE_IDS:raise ValueError("请选择已支持的本地声音")
         return value
     use_draw_things: bool = False
-    video_form: Literal["knowledge_cards", "process_diagram", "information_motion", "auto", "kinetic_typography", "image_slideshow", "chat_dialogue", "information_cards", "object_showcase", "dynamic_collage"] = "knowledge_cards"
+    video_form: Literal["knowledge_cards", "process_diagram", "information_motion", "auto", "kinetic_typography", "image_slideshow", "chat_dialogue", "information_cards", "object_showcase", "dynamic_collage", "illustrated_explainer"] = "knowledge_cards"
     visual_storytelling: bool = False
     slideshow_images: list[str] = Field(default_factory=list, max_length=12)
     image_materials: list[ImageMaterial] = Field(default_factory=list, max_length=12)
+    chapter_keywords: list[list[str]] | None = Field(default=None, max_length=12,
+        description="插画讲解：每章最多 2 个叠加关键词（每个 ≤12 字），与 chapters 一一对应")
+    illustration_style: str | None = Field(default=None,
+        description="插画讲解自动出图的画风包（g2/illustration_styles 下的文件名）；省略用 flat")
 
     @field_validator("slideshow_images")
     @classmethod
@@ -368,15 +373,38 @@ class CreateJobRequest(BaseModel):
         elif self.source_text is None:
             raise ValueError("source_text 为必填项")
         if self.duration_mode == "content":
-            if self.video_form not in {"auto", "process_diagram", "information_motion", "kinetic_typography", "image_slideshow", "chat_dialogue", "information_cards", "object_showcase", "dynamic_collage"}:
+            if self.video_form not in {"auto", "process_diagram", "information_motion", "kinetic_typography", "image_slideshow", "chat_dialogue", "information_cards", "object_showcase", "dynamic_collage", "illustrated_explainer"}:
                 raise ValueError("按内容组织请选择流程动态图解或简洁信息动效，也可选择动态排版、图片轮播和聊天对话体")
-        if self.slideshow_images and self.video_form not in {"image_slideshow", "object_showcase", "dynamic_collage"} and not mixed_cards:
+        if self.slideshow_images and self.video_form not in {"image_slideshow", "object_showcase", "dynamic_collage", "illustrated_explainer"} and not mixed_cards:
             raise ValueError("图片素材只用于图片轮播、对象展示或动态拼贴")
         if self.video_form in {"object_showcase", "dynamic_collage"}:
             if not self.slideshow_images:
                 raise ValueError("对象展示和动态拼贴需要已有图片；纯文稿可选择动态排版或信息图")
             if self.use_draw_things:
                 raise ValueError("对象展示和动态拼贴使用已有图片，请关闭自动场景图")
+        if self.video_form == "illustrated_explainer":
+            if self.input_mode != "narration" or not self.chapters:
+                raise ValueError("插画讲解需要按原稿分章配音（input_mode: narration）")
+            if self.slideshow_images and len(self.slideshow_images) != len(self.chapters):
+                raise ValueError("插画讲解的已有插画须每章一张；不传图片则由本机 Draw Things 按章生成")
+            if len(self.chapters) > 12:
+                raise ValueError("插画讲解最多 12 章")
+            # No pictures: AutoVideo plans the scenes and draws one per chapter.
+            self.use_draw_things = not self.slideshow_images
+        if self.illustration_style is not None:
+            from g2.illustration import style_keys
+            if self.video_form != "illustrated_explainer" or self.slideshow_images:
+                raise ValueError("illustration_style 仅用于由本机 Draw Things 出图的插画讲解")
+            if self.illustration_style not in style_keys():
+                raise ValueError(f"没有这个画风：{self.illustration_style}（可选 {'、'.join(style_keys())}）")
+        if self.chapter_keywords is not None:
+            if self.video_form != "illustrated_explainer" or not self.slideshow_images:
+                raise ValueError("chapter_keywords 仅用于附带插画的插画讲解；自动出图时关键词由分镜生成")
+            if len(self.chapter_keywords) != len(self.chapters or []) or any(
+                    len(row) > 2 or any(not word.strip() or len(word.strip()) > 12 or "\n" in word for word in row)
+                    for row in self.chapter_keywords):
+                raise ValueError("章节关键词须与章节一一对应，每章最多 2 个、每个 1 到 12 字")
+            self.chapter_keywords = [[word.strip() for word in row] for row in self.chapter_keywords]
         if self.video_form == "image_slideshow":
             self.use_draw_things = not bool(self.slideshow_images)
         if self.video_form in {"auto", "information_motion", "kinetic_typography", "chat_dialogue", "information_cards"} and self.use_draw_things:
@@ -483,14 +511,19 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
     store = JobStore(settings.data_dir)
     processor = G2ProcessRunner(settings, store)
     music_generation = MusicGeneration(settings)
-    worker = SingleWorker(settings, store, processor, idle_task=music_generation.run_one, on_start=music_generation.recover)
+
+    def recover_abandoned() -> None:
+        # Only the exclusive queue owner can declare another run abandoned.
+        for abandoned in store.recover_running():
+            processor.reap_orphan(abandoned.get("runner_pid"))
+        music_generation.recover()
+
+    worker = SingleWorker(settings, store, processor, idle_task=music_generation.run_one, on_start=recover_abandoned)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         store.initialize()
         music_generation.jobs.initialize()
-        for abandoned in store.recover_running():
-            processor.reap_orphan(abandoned.get("runner_pid"))
         if start_worker:
             application.state.worker_primary = worker.start()
         else:
@@ -537,7 +570,10 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
 
     @application.get("/api/health")
     def health():
-        return {"status": "ok", "worker_primary": bool(application.state.worker_primary)}
+        primary = bool(application.state.worker_primary)
+        alive = bool(worker.thread and worker.thread.is_alive())
+        return {"status": "degraded" if primary and not alive else "ok",
+                "worker_primary": primary and alive}
 
     @application.get("/api/config/status")
     def config_status():
@@ -569,20 +605,25 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
     def put_llm_config(payload: dict):
         saved = checked_llm_settings(payload)
         path = settings.llm_settings_file
-        if "fallback_providers" not in saved:
-            # the settings page does not edit the cross-service chain: saving the model there must not erase it
-            previous = llm_provider.read_settings(str(path)).get("fallback_providers")
-            if previous:
-                saved["fallback_providers"] = previous
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
-        temp.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, path)
+        with _LLM_CONFIG_LOCK:
+            if "fallback_providers" not in saved:
+                # the settings page does not edit the cross-service chain: saving the model there must not erase it
+                previous = llm_provider.read_settings(str(path)).get("fallback_providers")
+                if previous:
+                    saved["fallback_providers"] = previous
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+            try:
+                temp.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(temp, path)
+            finally:
+                temp.unlink(missing_ok=True)
         return llm_state()[2]
 
     @application.delete("/api/config/llm")
     def reset_llm_config():
-        settings.llm_settings_file.unlink(missing_ok=True)
+        with _LLM_CONFIG_LOCK:
+            settings.llm_settings_file.unlink(missing_ok=True)
         return llm_state()[2]
 
     @application.post("/api/config/llm/test")
@@ -591,7 +632,7 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
         if payload:
             saved = checked_llm_settings(payload)
             environ = {**settings.llm_environ(), "AUTOVIDEO_LLM_SETTINGS_FILE": ""}
-            candidate = settings.data_dir / "llm-settings.candidate.json"
+            candidate = settings.data_dir / f"llm-settings.candidate.{uuid4().hex}.json"
             candidate.parent.mkdir(parents=True, exist_ok=True)
             candidate.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
             try:
@@ -617,11 +658,17 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
         if voice_id not in VOICE_IDS:raise _error(404,"VOICE_NOT_FOUND","声音不存在。")
         check_voice(voice_id)
         import subprocess
-        path=settings.project_root/"g3/data/voice-samples"/voice_id/"sample.wav"
+        path=settings.data_dir/"voice-samples"/voice_id/"sample.wav"
+        legacy=settings.project_root/"g3/data/voice-samples"/voice_id/"sample.wav"
+        if not path.is_file() and legacy.is_file():
+            path = legacy
         if not path.is_file():
             try:
-                result=subprocess.run([str(settings.g2_python),str(settings.project_root/"g2/voice_preview.py"),voice_id],cwd=settings.project_root,capture_output=True,timeout=300)
+                env = {**os.environ, "AUTOVIDEO_DATA_DIR": str(settings.data_dir)}
+                result=subprocess.run([str(settings.g2_python),str(settings.project_root/"g2/voice_preview.py"),voice_id],cwd=settings.project_root,env=env,capture_output=True,timeout=300)
                 if result.returncode:raise RuntimeError("local voice failed")
+                if not path.is_file() and legacy.is_file():
+                    path = legacy
             except (OSError,RuntimeError,subprocess.TimeoutExpired) as exc:
                 raise _error(503,"VOICE_SAMPLE_FAILED","本地声音试听生成失败，请稍后重试或选择其他声音。") from exc
         return FileResponse(path,media_type="audio/wav")
@@ -837,7 +884,7 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
         from g2.production_plan import prepare_request
         payload = request.model_dump(exclude_none=True)
         payload["_production_submitted"] = {k: v for k, v in request._submitted.items()
-                                            if k in {"production_recipe", "production_context", "package", "production_mode", "visual_style", "video_form", "duration_mode", "target_duration_sec", "voice_id", "video_speed", "creative_intent", "packaging", "background_music", "brand"}}
+                                            if k in {"production_recipe", "production_context", "package", "production_mode", "visual_style", "video_form", "duration_mode", "target_duration_sec", "voice_id", "video_speed", "creative_intent", "packaging", "background_music", "brand", "illustration_style"}}
         try:
             import tempfile
             with tempfile.TemporaryDirectory(prefix="brand-preview-", dir=settings.data_dir) as folder:
@@ -854,9 +901,9 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
         payload = request.model_dump()
         payload["image_materials"] = [item.model_dump(exclude_none=True) for item in request.image_materials]
         payload["_production_submitted"] = {k: v for k, v in request._submitted.items()
-                                            if k in {"production_recipe", "production_context", "package", "production_mode", "visual_style", "video_form", "duration_mode", "target_duration_sec", "voice_id", "video_speed", "creative_intent", "packaging", "background_music", "brand"}}
+                                            if k in {"production_recipe", "production_context", "package", "production_mode", "visual_style", "video_form", "duration_mode", "target_duration_sec", "voice_id", "video_speed", "creative_intent", "packaging", "background_music", "brand", "illustration_style"}}
         payload["title"] = request.title or "".join(request.source_text.split())[:28] or "未命名视频"
-        for optional in ("chapters", "sources", "package", "packaging", "background_music", "brand"):
+        for optional in ("chapters", "sources", "package", "packaging", "background_music", "brand", "illustration_style"):
             if payload[optional] is None:
                 payload.pop(optional)
         def response(job: dict) -> dict:
@@ -897,10 +944,20 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
         except CreativeResourceError as exc:
             raise _error(422, "PRODUCTION_RECIPE_INVALID", str(exc)) from exc
         except (OSError, StoreError) as exc:
-            if getattr(exc, "code", "") == "IDEMPOTENCY_CONFLICT":
-                raise _error(409, exc.code, str(exc)) from exc
-            raise _error(500, getattr(exc, "code", "WORKSPACE_CREATE_FAILED"), "无法创建安全的任务工作区。") from exc
+            code = getattr(exc, "code", "")
+            if code == "IDEMPOTENCY_CONFLICT":
+                raise _error(409, code, str(exc)) from exc
+            if code in {"STORAGE_OFFLINE", "STORAGE_MIGRATING"}:
+                raise _error(503, code, str(exc)) from exc
+            raise _error(500, code or "WORKSPACE_CREATE_FAILED", "无法创建安全的任务工作区。") from exc
         return response(job)
+
+    def _require_job_uuid(job_id: str) -> str:
+        try:
+            UUID(job_id)
+        except ValueError as exc:
+            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
+        return job_id
 
     @application.get("/api/jobs")
     def list_jobs(limit: int = Query(default=20, ge=1, le=50), offset: int = Query(default=0, ge=0),
@@ -911,38 +968,32 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
 
     @application.get("/api/jobs/{job_id}")
     def get_job(job_id: str):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
             return store.get_job(job_id)
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
         except StoreError as exc:
             raise _error(404, exc.code, str(exc)) from exc
 
     @application.get("/api/jobs/{job_id}/editable-content")
     def editable_content(job_id: str):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
             return store.editable_content(job_id)
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
         except StoreError as exc:
             raise _error(404 if exc.code == "JOB_NOT_FOUND" else 409, exc.code, str(exc)) from exc
 
     @application.get("/api/jobs/{job_id}/revisions")
     def revisions(job_id: str):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
             return {"items": store.content_revisions(job_id)}
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
         except StoreError as exc:
             raise _error(404, exc.code, str(exc)) from exc
 
     @application.post("/api/jobs/{job_id}/revisions", status_code=202)
     def create_revision(job_id: str, request: ContentRevisionRequest):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
             parent = store.get_job(job_id)
             if parent["status"] not in {"COMPLETED", "FAILED", "CANCELLED"}:
                 raise _error(409, "REVISION_NOT_ALLOWED", "请在当前任务结束后创建修订版。")
@@ -969,7 +1020,7 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
                 payload["content_notices"] = [{"chapter_index": None, "message": "原稿有内容待核实，修订后仍需核对来源"}]
             if request.mode == "source":
                 try:
-                    fields = ("title", "source_text", "target_duration_sec", "duration_mode", "theme", "voice_id", "video_form", "use_draw_things", "creative_intent", "video_speed", "slideshow_images", "image_materials", "visual_storytelling", "production_mode", "visual_style", "production_context", "content_notices")
+                    fields = ("title", "source_text", "target_duration_sec", "duration_mode", "theme", "voice_id", "video_form", "use_draw_things", "creative_intent", "video_speed", "slideshow_images", "image_materials", "visual_storytelling", "production_mode", "visual_style", "production_context", "content_notices", "illustration_style")
                     packaging_fields = ("packaging",) if payload.get("packaging_resolved") else ("package",)
                     checked = CreateJobRequest(**{k: payload[k] for k in (*fields, *packaging_fields) if k in payload})
                 except ValidationError as exc:
@@ -987,21 +1038,23 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
             raise _error(422, "BRAND_INVALID", str(exc)) from exc
         except ImageImportError as exc:
             raise _error(409, "CREATIVE_IMAGE_INVALID", str(exc)) from exc
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
+        except PackageConfigError as exc:
+            raise _error(422, "PACKAGING_INVALID", str(exc)) from exc
+        except ProductionPlanError as exc:
+            raise _error(422, "PRODUCTION_PLAN_INVALID", str(exc)) from exc
+        except CreativeResourceError as exc:
+            raise _error(422, "PRODUCTION_RECIPE_INVALID", str(exc)) from exc
+        except MusicError as exc:
+            raise _error(422, "MUSIC_INVALID", str(exc)) from exc
         except StoreError as exc:
-            raise _error(404 if exc.code == "JOB_NOT_FOUND" else 409, exc.code, str(exc)) from exc
+            status_code = 503 if exc.code in {"STORAGE_OFFLINE", "STORAGE_MIGRATING"} else (404 if exc.code == "JOB_NOT_FOUND" else 409)
+            raise _error(status_code, exc.code, str(exc)) from exc
 
     @application.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
-            job = store.get_job(job_id)
-            if job["status"] not in {"QUEUED", "RUNNING"}:
-                raise _error(409, "INVALID_STATE", "只有等待或运行中的任务可以取消。")
             return store.request_cancel(job_id)
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
         except StoreError as exc:
             code = 404 if exc.code == "JOB_NOT_FOUND" else 409
             raise _error(code, exc.code, str(exc)) from exc
@@ -1058,8 +1111,8 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
 
     @application.post("/api/jobs/{job_id}/scene-images/{scene_id}/regenerate", status_code=202)
     def regenerate_scene(job_id: str, scene_id: str, request: SceneRegenerationRequest):
+        _require_job_uuid(job_id)
         try:
-            UUID(job_id)
             readiness = preflight(settings)
             renderer_ready = (readiness.get("checks") or {}).get("remotion_renderer", readiness.get("ready"))
             if not renderer_ready:
@@ -1070,10 +1123,10 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True, p
             job = store.create_scene_edit_job(edited_job_id, job_id, scene_id, request.prompt_extra)
             return {"job_id": edited_job_id, "parent_job_id": job_id, "scene_id": scene_id,
                     "status": job["status"], "status_url": f"/api/jobs/{edited_job_id}"}
-        except ValueError as exc:
-            raise _error(404, "JOB_NOT_FOUND", "任务不存在。") from exc
+        except (BrandError, PackageConfigError, ProductionPlanError, CreativeResourceError, MusicError) as exc:
+            raise _error(422, "SCENE_EDIT_CONFIG_INVALID", str(exc)) from exc
         except StoreError as exc:
-            code = 404 if exc.code in {"JOB_NOT_FOUND", "SCENE_IMAGE_NOT_FOUND"} else 409
+            code = 503 if exc.code in {"STORAGE_OFFLINE", "STORAGE_MIGRATING"} else (404 if exc.code in {"JOB_NOT_FOUND", "SCENE_IMAGE_NOT_FOUND"} else 409)
             raise _error(code, exc.code, str(exc)) from exc
 
     @application.get("/api/jobs/{job_id}/scene-images/{scene_id}")

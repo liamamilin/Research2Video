@@ -13,9 +13,11 @@ import time
 from PIL import Image, ImageDraw, ImageFont
 
 
-def font(size: int):
-    candidates = ("/System/Library/Fonts/Hiragino Sans GB.ttc",
-                  "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+def font(size: int, serif: bool = False):
+    candidates = (("/System/Library/Fonts/Supplemental/Songti.ttc",) if serif else ()) + (
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    )
     for path in candidates:
         if Path(path).is_file():
             return ImageFont.truetype(path, size)
@@ -25,7 +27,7 @@ def font(size: int):
 def lines(text: str, face, width: int) -> list[str]:
     """Pixel wrap with indivisible Latin words, model numbers and numeric units."""
     result, current = [], ""
-    atoms = re.findall(r"[A-Za-z0-9]+(?:[.'’+-][A-Za-z0-9]+)*(?:%|％|℃|°C|小时|分钟|秒|毫安时|元|块)?|\n|.", text)
+    atoms = re.findall(r"[A-Za-z0-9]+(?:[.'’+-][A-Za-z0-9]+)*(?:%|％|℃|°C|小时|分钟|秒|毫安时|元|块|倍)?|\n|.", text)
     current_atoms = []
     for char in atoms:
         if char == "\n":
@@ -51,9 +53,9 @@ def lines(text: str, face, width: int) -> list[str]:
 
 
 def draw_text(draw, text: str, xy: tuple[int, int], *, width: int, size: int,
-              max_lines: int, color: str, minimum: int = 24) -> list[str]:
+              max_lines: int, color: str, minimum: int = 24, serif: bool = False) -> list[str]:
     for selected in range(size, min(size, minimum) - 1, -2):
-        face = font(selected)
+        face = font(selected, serif=serif)
         wrapped = lines(text, face, width)
         if len(wrapped) <= max_lines and all(face.getlength(line) <= width for line in wrapped):
             break
@@ -176,7 +178,7 @@ def draw_card(scene: dict, *, title: str, index: int, count: int, style: dict,
         draw_text(draw, badge["text"], (1638, 51), width=182, size=27, max_lines=1,
                   color=contrast_text(accent), minimum=14)
     draw_text(draw, scene["props"]["title"], (80, 140), width=1540, size=44,
-              max_lines=2, color=style["text"], minimum=24)
+              max_lines=2, color=style["text"], minimum=24, serif=True)
     if not header:
         draw.text((1710, 157), f"{index + 1:02d} / {count:02d}", font=font(25), fill=style["muted"])
     draw.rounded_rectangle((80, 275, 1840, 806), radius=30, fill=style["surface"])
@@ -374,10 +376,12 @@ def verify_captions(pipeline, qa: dict) -> dict:
     verify_plan(ir, plan)
     if (pipeline.ARTIFACTS / "captions.srt").read_text() != srt_text(plan["cues"]):
         raise pipeline.G2Fault("FAST_CAPTION_TEXT_MISMATCH", "字幕文件与逐字覆盖计划不一致")
-    targets = {round((row["start_ms"] + row["end_ms"]) * 30 / 2000) for row in plan["cues"]}
+    max_frame = max(0, round(ir["video"]["duration_ms"] * 30 / 1000) - 1)
+    clamp = lambda f: min(max_frame, max(0, f))  # noqa: E731
+    targets = {clamp(round((row["start_ms"] + row["end_ms"]) * 30 / 2000)) for row in plan["cues"]}
     for left, right in zip(plan["cues"], plan["cues"][1:]):
         if right["start_ms"] - left["end_ms"] >= 250:
-            targets.add(round((left["end_ms"] + right["start_ms"]) * 30 / 2000))
+            targets.add(clamp(round((left["end_ms"] + right["start_ms"]) * 30 / 2000)))
     targets = sorted(targets)
     folder = pipeline.ARTIFACTS / "fast-caption-check"
     folder.mkdir(exist_ok=False)
@@ -389,11 +393,11 @@ def verify_captions(pipeline, qa: dict) -> dict:
     ass_path = str(ass).replace("\\", "\\\\").replace(":", "\\:").replace("'", "'\\''")
     expression = "+".join(f"eq(n\\,{frame})" for frame in targets)
     pipeline._run_fixed_command("fast-caption-pixels", [pipeline.FFMPEG, "-nostdin", "-v", "error", "-y",
-        "-i", pipeline.VIDEO_PATH, "-vf", f"select={expression}", "-vsync", "0", folder / "frame-%04d.png"], pipeline.PROJECT)
+        "-i", pipeline.VIDEO_PATH, "-vf", f"select={expression}", "-vsync", "0", folder / "frame-%06d.png"], pipeline.PROJECT)
     files = sorted(folder.glob("*.png"))
     pipeline._run_fixed_command("fast-caption-reference", [pipeline.FFMPEG, "-nostdin", "-v", "error", "-y",
         "-f", "lavfi", "-i", f"color=c=0x{style.get('background', '#f3f5f1')[1:]}:s=1920x1080:r=30:d={ir['video']['duration_ms'] / 1000}",
-        "-vf", f"ass=filename='{ass_path}',select={expression}", "-vsync", "0", reference / "frame-%04d.png"], pipeline.PROJECT)
+        "-vf", f"ass=filename='{ass_path}',select={expression}", "-vsync", "0", reference / "frame-%06d.png"], pipeline.PROJECT)
     expected = sorted(reference.glob("*.png"))
     if len(files) != len(targets) or len(expected) != len(targets):
         raise pipeline.G2Fault("FAST_CAPTION_MISSING", "未提取完整字幕检查帧")

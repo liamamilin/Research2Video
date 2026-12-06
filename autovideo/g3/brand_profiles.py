@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import contextmanager
 import copy
+import fcntl
 import hashlib
 import io
 import json
@@ -16,6 +18,14 @@ import wave
 from g2.branding import BrandError, check_record, digest, frozen_input, identity, profile, selection
 
 MAX_BYTES = 4 * 1024 * 1024
+
+
+@contextmanager
+def _brand_lock(folder: Path):
+    lock_path = safe(folder / ".brand.lock")
+    with lock_path.open("a") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
 
 
 def root(data_dir: Path) -> Path:
@@ -50,11 +60,12 @@ def load(data_dir: Path, key: str) -> dict:
 def save(data_dir: Path, key: str, body: dict) -> dict:
     folder = safe(root(data_dir) / identity(key))
     folder.mkdir(exist_ok=True)
-    # Assets are changed only by upload; editing copy cannot point to arbitrary files.
-    assets = load(data_dir, key)["assets"] if (folder / "profile.json").exists() else {}
-    result = profile({**body, "id": key, "assets": assets})
-    write(folder / "profile.json", result)
-    return result
+    with _brand_lock(folder):
+        # Assets are changed only by upload; editing copy cannot point to arbitrary files.
+        assets = load(data_dir, key)["assets"] if (folder / "profile.json").exists() else {}
+        result = profile({**body, "id": key, "assets": assets})
+        write(folder / "profile.json", result)
+        return result
 
 
 def active(data_dir: Path) -> dict:
@@ -80,7 +91,10 @@ def activate(data_dir: Path, body: dict) -> dict:
 def listing(data_dir: Path) -> dict:
     profiles = []
     for path in sorted(root(data_dir).glob("*/profile.json")):
-        profiles.append(load(data_dir, path.parent.name))
+        try:
+            profiles.append(load(data_dir, path.parent.name))
+        except BrandError:
+            continue
     return {"active": active(data_dir), "profiles": profiles}
 
 
@@ -122,16 +136,24 @@ def upload(data_dir: Path, key: str, kind: str, encoded: str) -> dict:
                     raise BrandError("声标文件不完整")
     except (OSError, ValueError, wave.Error, binascii.Error, Image.DecompressionBombError) as exc:
         raise BrandError("品牌素材格式无效：" + str(exc)) from exc
-    config = load(data_dir, key)
-    sha = hashlib.sha256(raw).hexdigest()
-    asset = {"file": sha + (".png" if kind == "logo" else ".wav"), "sha256": sha}
-    path = safe(root(data_dir) / key / asset["file"])
-    if not path.exists():
-        with path.open("xb") as stream:
-            stream.write(raw)
-    config["assets"][kind] = asset
-    write(root(data_dir) / key / "profile.json", config)
-    return config
+    folder = safe(root(data_dir) / identity(key))
+    if not (folder / "profile.json").exists():
+        raise BrandError("品牌配置不存在或无法读取")
+    with _brand_lock(folder):
+        config = load(data_dir, key)
+        sha = hashlib.sha256(raw).hexdigest()
+        asset = {"file": sha + (".png" if kind == "logo" else ".wav"), "sha256": sha}
+        path = safe(folder / asset["file"])
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+            tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+            try:
+                tmp.write_bytes(raw)
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        config["assets"][kind] = asset
+        write(folder / "profile.json", config)
+        return config
 
 
 def freeze(data_dir: Path, input_dir: Path, request: dict) -> dict:

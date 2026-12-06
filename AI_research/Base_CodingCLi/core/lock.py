@@ -191,9 +191,20 @@ class LockManager:
         if isinstance(pid, int) and pid > 0:
             try:
                 os.kill(pid, 0)
-                return False  # A live owner must not lose its lock just because time passed.
             except ProcessLookupError:
                 return True  # A crashed worker can retry immediately.
             except PermissionError:
                 return False
+            if pid == os.getpid():
+                owner = str(payload.get("owner_id") or "")
+                prefix = f"{pid}:"
+                if owner.startswith(prefix):
+                    try:
+                        tid = int(owner[len(prefix):])
+                        alive_tids = {t.ident for t in threading.enumerate()}
+                        if tid not in alive_tids:
+                            return True
+                    except ValueError:
+                        pass
+            return False  # A live owner must not lose its lock just because time passed.
         return time.time() - payload.get('started_at', 0) > self.stale_after
