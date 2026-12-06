@@ -47,7 +47,7 @@ python scripts/check_console_performance.py
 
 ### 列表的读取成本
 
-- YAML 文件每次读取最新文本，只复用相同文本的解析结果。缓存最多 128 份、每份最多 128,000 字符，返回深拷贝；编辑文件或预览共享部件立即生效，各调用不能互相污染配置。
+- YAML 文件每次读取最新文本，只复用相同文本的解析结果。缓存最多 1024 份（`core/yaml_cache.py`）、每份最多 128,000 字符，返回深拷贝；编辑文件或预览共享部件立即生效，各调用不能互相污染配置。`core/config.py:_find_job_path` 另维护按目录文件 `(mtime_ns, size)` 校验的 Job 路径索引，避免历史/缺失 Job 触发全目录递归扫描。
 - 栏目列表一次展开配方，直接使用该次结果的状态；不再为每个栏目重读整个配方目录。
 - 生产配置列表与文稿计数共用已加载的配置；时长变体复用已展开的配方。任务来源目录和矩阵归属只扫描一次，同次请求的所有配置共用该快照。
 - 文稿列表和看板批量读取当前版本；产出页只读取标题，不解析逐篇文稿和审核 JSON。看板批量读取出片状态，不读取每次出片的正文和请求。
@@ -118,5 +118,23 @@ python scripts/check_console_performance.py
 ### 成片与发布返回等待（2026-10-24）
 
 发现动态栏目（如 `flash-nr`）每次查名称都重新展开全套配方。改为复用本次请求的配方快照，并复用同一变体的解析结果；缓存不跨请求，修改配方后下次读取立即生效。当前 24 条记录交替测试旧、新读取逻辑各 8 次，中位数由 57.5 ms 降为 41.7 ms（约 27%）；这是配置已预热的本地处理函数耗时，不包括浏览器、鉴权和网关。
+
+> 2026-10-25 的一次性巡检快照已归档至 [`spec/archive/console-performance-audit-20261025.md`](archive/console-performance-audit-20261025.md)。
+
+### 三阶段系统性性能与稳定性优化（2026-12-05，commit `4dd05b9b`）
+
+针对线上日志暴露的 `/api/video/scripts` 长尾卡顿（最高 75~399 秒）、`/api/live` 偶发阻塞（最高 40 秒）以及 `run_web.py` 26 小时累计 508 分钟 CPU 消耗，完成三阶段治理：
+
+1. **热点读接口与前端体验**：
+   - `core/config.py` 为 `_find_job_path` 增加 `(mtime_ns, size)` 目录索引缓存；
+   - `web/services/read_cache.py` 增加 `stale-while-revalidate`（`stale_seconds`），版本校验型缓存（`/api/video/scripts`、`board`、`shipments`、`alerts`、`outputs`）TTL 提至 `120s` + `300s` SWR，并为原先无缓存的 `/api/video/quality`、`/api/chains/{key}`、`/api/chains/{key}/scope` 补齐缓存与写失效；
+   - `web/routes/video.py` 移除 `list_scripts_http` 冗余的 `jsonable_encoder`，直接 `json.dumps(..., default=str)`（863 条数据序列化从 95.7 ms 降至 10.1 ms）；
+   - `ui/src/pages/VideoScripts.tsx` 增加 25 秒加载超时提示与重试、10 秒切页防抖与 60 秒空闲轮询。
+2. **后台 CPU 空转治理与可观测性**：
+   - `platform_manager.tick()` 与 `douyin._auto_enqueue()` 的 `candidates()` 扫描（单次 ~388 ms）增加 `video_store.db_revision()` 变化短路（空结果最长 5 分钟内跳过重扫），并放宽抖音、社媒、B 站、专题与手动分析的空闲轮询周期；
+   - `web/server.py` 增加事件循环卡顿监控（`Event loop lag` >500 ms 告警）与慢后台 tick 告警（>3 s）。
+3. **服务端分页与后台 Worker 进程解耦**：
+   - `GET /api/video/scripts` 向后兼容支持 `limit`、`offset`、`matrix`、`status`、`q` 并返回 `X-Total-Count`（50 条分页响应约 18.5 KB gzip，热命中 0.25 ms，切页 1.3 ms）；前端 `VideoScripts.tsx` 冷加载先拉前 60 条快速首屏，超 60 条时后台静默补齐完整数据；
+   - 新增独立进程入口 `web/worker.py` 与 `python run_web.py worker`，`run_web.py serve` 默认自动派生并托管子进程运行重型后台循环（Web 进程仅保留轻量的 `assistant-batches`，彻底隔离 GIL 争抢；可通过 `--in-process-workers` 或 `AREC_EXTERNAL_WORKER=0` 回退单进程）。
 
 前端同一登录会话返回页面时先显示最近一次成功列表，立即后台更新，并显示「正在更新成片状态」。首次进入仍读取最新数据，刷新失败保留已有结果和错误提示；离开取消请求，不同登录不复用列表。未使用有固定有效期的服务端结果缓存，成片、发布与归档变化仍由每次读取返回。前端回归覆盖慢响应下返回列表、后台替换状态和登录隔离；后端覆盖变体不重复扫描与修改后新请求即时生效。基准数据保存在 `output/ui-acceptance/publish-performance-20261024/benchmark.json`。

@@ -14,7 +14,8 @@ python run.py --validate          # Check configs
 
 # Web UI
 python run_web.py create-admin <username> <password>
-python run_web.py serve           # cold start / dev; production local stack uses gateway :8775 → app :8766
+python run_web.py serve           # cold start / dev; production local stack uses gateway :8775 → app :8766 + isolated worker
+python run_web.py worker          # standalone background worker (auto-spawned by `serve` unless `--in-process-workers` / `AREC_EXTERNAL_WORKER=0`)
 
 # Restart running local services (preferred; idle-safe)
 bash scripts/restart_service.sh                      # Research app only
@@ -66,9 +67,18 @@ React SPA → FastAPI → core/engine.py (with cancel_token + progress_cb)
 ```
 
 With `gateway.enabled` (config/web.yaml) a stdlib-only front door owns the public
-port and starts the app on demand, so a bookmarked URL revives the app and the LAN
+port (`:8775`) and starts the app on demand, so a bookmarked URL revives the app and the LAN
 switch can expose it to a phone. The app then always listens on
-`gateway.app_port`, loopback only. See `spec/gateway.md`.
+`gateway.app_port` (`:8766`), loopback only, and automatically supervises an isolated
+`run_web.py worker` child process (`web/worker.py`) for periodic platform/autopilot/archive
+loops so background CPU/SQLite work does not contend with the web event loop. See `spec/gateway.md`.
+
+### Authoritative Docs Index
+
+- End-to-end production chain: [`spec/end-to-end-production-chain.md`](spec/end-to-end-production-chain.md)
+- Gateway & process topology: [`spec/gateway.md`](spec/gateway.md)
+- Console performance & stability: [`spec/console-performance.md`](spec/console-performance.md)
+- Archived legacy docs & historical audits: [`spec/archive/`](spec/archive/)
 
 ## Conventions
 
